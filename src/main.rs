@@ -1,0 +1,943 @@
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::Write;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr;
+use std::process::{Command, Stdio};
+
+const REFERENCE_CLI_VERSION: &str = "2026.11.23";
+const CLI_USAGE_ERROR: i32 = 2;
+const CLI_MISSING_YTDLP: i32 = 127;
+const DEFAULT_FORMAT_SELECTOR: &str = "bv*+ba/b";
+const DOWNLOAD_BUFFER_BYTES: usize = 64 * 1024;
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_COMMAND: u32 = 0x0111;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_SETFONT: u32 = 0x0030;
+const GWLP_USERDATA: i32 = -21;
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+const WS_CHILD: u32 = 0x40000000;
+const WS_VISIBLE: u32 = 0x10000000;
+const WS_TABSTOP: u32 = 0x00010000;
+const WS_EX_CLIENTEDGE: u32 = 0x00000200;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const BS_PUSHBUTTON: u32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const PBM_SETRANGE32: u32 = 0x0406;
+const PBM_SETPOS: u32 = 0x0402;
+const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
+const INTERNET_FLAG_RELOAD: u32 = 0x80000000;
+const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x04000000;
+const INTERNET_FLAG_NO_UI: u32 = 0x02000000;
+const HTTP_QUERY_CONTENT_TYPE: u32 = 1;
+const HTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+const HTTP_QUERY_STATUS_CODE: u32 = 19;
+const HTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
+
+#[allow(non_camel_case_types)]
+type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HICON = *mut c_void;
+type HCURSOR = *mut c_void;
+type HBRUSH = *mut c_void;
+type HMENU = *mut c_void;
+type HDC = *mut c_void;
+type HBITMAP = *mut c_void;
+type HFONT = *mut c_void;
+type HGDIOBJ = *mut c_void;
+type HINTERNET = *mut c_void;
+type BOOL = i32;
+type UINT = u32;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+type WindowProcedure = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    wnd_proc: Option<WindowProcedure>,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: HINSTANCE,
+    icon: HICON,
+    cursor: HCURSOR,
+    background: HBRUSH,
+    menu_name: *const u16,
+    class_name: *const u16,
+    icon_small: HICON,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: HWND,
+    message: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: u32,
+    point: Point,
+}
+
+#[repr(C)]
+struct CreateStructW {
+    create_params: *mut c_void,
+    instance: HINSTANCE,
+    menu: HMENU,
+    parent: HWND,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    name: *const u16,
+    class: *const u16,
+    ex_style: u32,
+}
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: HDC,
+    erase: BOOL,
+    paint: Rect,
+    restore: BOOL,
+    inc_update: BOOL,
+    reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    image_size: u32,
+    x_pixels_per_meter: i32,
+    y_pixels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(class: *const WndClassExW) -> u16;
+    fn CreateWindowExW(ex_style: u32, class: *const u16, title: *const u16, style: u32,
+        x: i32, y: i32, width: i32, height: i32, parent: HWND, menu: HMENU,
+        instance: HINSTANCE, param: *mut c_void) -> HWND;
+    fn DefWindowProcW(hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
+    fn ShowWindow(hwnd: HWND, command: i32) -> BOOL;
+    fn UpdateWindow(hwnd: HWND) -> BOOL;
+    fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
+    fn TranslateMessage(msg: *const Msg) -> BOOL;
+    fn DispatchMessageW(msg: *const Msg) -> LRESULT;
+    fn PostQuitMessage(code: i32);
+    fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
+    fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    fn GetWindowTextW(hwnd: HWND, text: *mut u16, max: i32) -> i32;
+    fn SendMessageW(hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: BOOL) -> BOOL;
+    fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> HDC;
+    fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> BOOL;
+    fn GetClientRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
+    fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
+    fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn DeleteObject(object: HGDIOBJ) -> BOOL;
+    fn GetStockObject(index: i32) -> HGDIOBJ;
+    fn SetBkMode(dc: HDC, mode: i32) -> i32;
+    fn SetBkColor(dc: HDC, color: u32) -> u32;
+    fn SetTextColor(dc: HDC, color: u32) -> u32;
+    fn FillRect(dc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
+    fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32,
+        italic: u32, underline: u32, strike_out: u32, charset: u32, output_precision: u32,
+        clip_precision: u32, quality: u32, pitch_and_family: u32, face: *const u16) -> HFONT;
+    fn SelectObject(dc: HDC, object: HGDIOBJ) -> HGDIOBJ;
+    fn CreateCompatibleDC(dc: HDC) -> HDC;
+    fn DeleteDC(dc: HDC) -> BOOL;
+    fn CreateDIBSection(dc: HDC, info: *const BitmapInfo, usage: u32, bits: *mut *mut c_void,
+        section: *mut c_void, offset: u32) -> HBITMAP;
+    fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
+    fn SetWindowPos(hwnd: HWND, insert_after: HWND, x: i32, y: i32, width: i32, height: i32,
+        flags: u32) -> BOOL;
+    fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+    fn Sleep(milliseconds: u32);
+    fn GetDC(hwnd: HWND) -> HDC;
+    fn ReleaseDC(hwnd: HWND, dc: HDC) -> i32;
+    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, kind: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GdiFlush() -> BOOL;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControls();
+}
+
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetOpenW(agent: *const u16, access_type: u32, proxy: *const u16,
+        bypass: *const u16, flags: u32) -> HINTERNET;
+    fn InternetOpenUrlW(session: HINTERNET, url: *const u16, headers: *const u16,
+        headers_length: u32, flags: u32, context: usize) -> HINTERNET;
+    fn InternetCloseHandle(handle: HINTERNET) -> BOOL;
+    fn InternetReadFile(handle: HINTERNET, buffer: *mut c_void, bytes_to_read: u32,
+        bytes_read: *mut u32) -> BOOL;
+    fn HttpQueryInfoW(request: HINTERNET, info_level: u32, buffer: *mut c_void,
+        buffer_length: *mut u32, index: *mut u32) -> BOOL;
+}
+
+struct WindowState {
+    url: HWND,
+    destination: HWND,
+    status: HWND,
+    download: HWND,
+    progress: HWND,
+    normal_font: HFONT,
+    heading_font: HFONT,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        Self {
+            url: ptr::null_mut(),
+            destination: ptr::null_mut(),
+            status: ptr::null_mut(),
+            download: ptr::null_mut(),
+            progress: ptr::null_mut(),
+            normal_font: ptr::null_mut(),
+            heading_font: ptr::null_mut(),
+        }
+    }
+}
+
+static mut BACKGROUND_BRUSH: HBRUSH = ptr::null_mut();
+static mut EDIT_BRUSH: HBRUSH = ptr::null_mut();
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn get_text(hwnd: HWND) -> String {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let count = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
+        String::from_utf16_lossy(&buffer[..count])
+    }
+}
+
+unsafe fn set_text(hwnd: HWND, text: &str) {
+    let value = wide(text);
+    SetWindowTextW(hwnd, value.as_ptr());
+    UpdateWindow(hwnd);
+}
+
+unsafe fn create_control(parent: HWND, class: &str, text: &str, style: u32,
+    ex_style: u32, x: i32, y: i32, width: i32, height: i32, id: usize,
+    instance: HINSTANCE) -> HWND {
+    let class_name = wide(class);
+    let text_value = wide(text);
+    CreateWindowExW(ex_style, class_name.as_ptr(), text_value.as_ptr(), style,
+        x, y, width, height, parent, id as HMENU, instance, ptr::null_mut())
+}
+
+unsafe fn apply_font(hwnd: HWND, font: HFONT) {
+    SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+}
+
+unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTANCE) {
+    let normal_face = wide("Segoe UI");
+    state.normal_font = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, normal_face.as_ptr());
+    state.heading_font = CreateFontW(-31, 0, 0, 0, 650, 0, 0, 0, 1, 0, 0, 5, 0, normal_face.as_ptr());
+
+    let label_style = WS_CHILD | WS_VISIBLE;
+    let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
+    let label = |text: &str, x, y, width, height| unsafe {
+        create_control(hwnd, "STATIC", text, label_style, 0, x, y, width, height, 0, instance)
+    };
+    let badge = label("LINKDROP  /  DIRECT MEDIA", 58, 34, 400, 25);
+    apply_font(badge, state.normal_font);
+    let heading = label("Save a media link", 58, 74, 780, 48);
+    apply_font(heading, state.heading_font);
+    let intro = label("Download a direct media-file URL to a location on your computer.", 60, 127, 790, 26);
+    apply_font(intro, state.normal_font);
+    let url_label = label("MEDIA URL", 60, 192, 260, 24);
+    apply_font(url_label, state.normal_font);
+    state.url = create_control(hwnd, "EDIT", "", edit_style, WS_EX_CLIENTEDGE,
+        60, 221, 820, 42, 0, instance);
+    apply_font(state.url, state.normal_font);
+    let url_hint = wide("https://example.com/media.mp4");
+    SendMessageW(state.url, 0x1501, 1, url_hint.as_ptr() as LPARAM);
+    let path_label = label("SAVE FILE AS", 60, 290, 260, 24);
+    apply_font(path_label, state.normal_font);
+    let default_path = default_destination();
+    state.destination = create_control(hwnd, "EDIT", &default_path, edit_style,
+        WS_EX_CLIENTEDGE, 60, 319, 820, 42, 0, instance);
+    apply_font(state.destination, state.normal_font);
+    state.download = create_control(hwnd, "BUTTON", "Download media", WS_CHILD | WS_VISIBLE |
+        WS_TABSTOP | BS_PUSHBUTTON, 0, 60, 394, 190, 48, 100, instance);
+    apply_font(state.download, state.normal_font);
+    state.progress = create_control(hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE,
+        0, 60, 467, 820, 18, 0, instance);
+    SendMessageW(state.progress, PBM_SETRANGE32, 0, 100);
+    state.status = create_control(hwnd, "STATIC", "Ready. Paste a direct media-file URL to begin.",
+        WS_CHILD | WS_VISIBLE, 0, 60, 501, 820, 28, 0, instance);
+    apply_font(state.status, state.normal_font);
+    let note = label("Platform pages and streaming playlists are not supported in this compact version.",
+        60, 547, 820, 28);
+    apply_font(note, state.normal_font);
+    let footer_text = format!("Reference CLI build {REFERENCE_CLI_VERSION}  ·  Your download stays on your device.");
+    let footer = label(&footer_text, 60, 607, 820, 24);
+    apply_font(footer, state.normal_font);
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: UINT,
+    w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if message == 0x0081 {
+        let create = l_param as *const CreateStructW;
+        if !create.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).create_params as isize);
+        }
+        return 1;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    match message {
+        WM_CREATE => {
+            InitCommonControls();
+            if !state_ptr.is_null() {
+                let instance = GetModuleHandleW(ptr::null());
+                create_controls(hwnd, &mut *state_ptr, instance);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut paint: PaintStruct = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut rect: Rect = zeroed();
+            GetClientRect(hwnd, &mut rect);
+            FillRect(dc, &rect, BACKGROUND_BRUSH);
+            let accent = CreateSolidBrush(0x00A7D6A4);
+            let stripe = Rect { left: 60, top: 169, right: 880, bottom: 171 };
+            FillRect(dc, &stripe, accent);
+            DeleteObject(accent);
+            EndPaint(hwnd, &paint);
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = w_param as HDC;
+            SetTextColor(dc, 0x00E8EEF4);
+            SetBkMode(dc, 1);
+            GetStockObject(5) as LRESULT
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = w_param as HDC;
+            SetTextColor(dc, 0x00F3F6FA);
+            SetBkColor(dc, 0x00232F3D);
+            EDIT_BRUSH as LRESULT
+        }
+        WM_COMMAND => {
+            let control_id = w_param & 0xFFFF;
+            if control_id == 100 && !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                let url = get_text(state.url).trim().to_owned();
+                let destination = PathBuf::from(get_text(state.destination).trim());
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    set_text(state.status, "Enter a complete HTTP or HTTPS media-file URL.");
+                    return 0;
+                }
+                if destination.as_os_str().is_empty() {
+                    set_text(state.status, "Choose a file name and save location first.");
+                    return 0;
+                }
+                if destination.exists() {
+                    set_text(state.status, "That file already exists. Choose another name to avoid overwriting it.");
+                    return 0;
+                }
+                EnableWindow(state.url, 0);
+                EnableWindow(state.destination, 0);
+                EnableWindow(state.download, 0);
+                SendMessageW(state.progress, PBM_SETPOS, 0, 0);
+                set_text(state.status, "Connecting to the media server...");
+                let result = download_with_ytdlp(&url, &destination, Some((state.status, state.progress)));
+                EnableWindow(state.url, 1);
+                EnableWindow(state.destination, 1);
+                EnableWindow(state.download, 1);
+                match result {
+                    Ok(bytes) => {
+                        SendMessageW(state.progress, PBM_SETPOS, 100, 0);
+                        set_text(state.status, &format!("Saved {bytes} bytes to {}", destination.display()));
+                    }
+                    Err(error) => set_text(state.status, &error),
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, message, w_param, l_param)
+            }
+        }
+        WM_DESTROY => {
+            if !state_ptr.is_null() {
+                if !(*state_ptr).normal_font.is_null() { DeleteObject((*state_ptr).normal_font); }
+                if !(*state_ptr).heading_font.is_null() { DeleteObject((*state_ptr).heading_font); }
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, message, w_param, l_param),
+    }
+}
+
+fn default_destination() -> String {
+    let root = std::env::var_os("USERPROFILE").map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    root.join("Downloads").join("media.bin").to_string_lossy().into_owned()
+}
+
+struct InternetHandle(HINTERNET);
+
+impl Drop for InternetHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() { InternetCloseHandle(self.0); }
+        }
+    }
+}
+
+unsafe fn query_number(request: HINTERNET, header: u32) -> Option<u32> {
+    let mut value = 0u32;
+    let mut length = size_of::<u32>() as u32;
+    if HttpQueryInfoW(request, header | HTTP_QUERY_FLAG_NUMBER,
+        &mut value as *mut u32 as *mut c_void, &mut length, ptr::null_mut()) != 0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+unsafe fn query_content_type(request: HINTERNET) -> Option<String> {
+    let mut buffer = [0u16; 512];
+    let mut length = (buffer.len() * size_of::<u16>()) as u32;
+    if HttpQueryInfoW(request, HTTP_QUERY_CONTENT_TYPE,
+        buffer.as_mut_ptr() as *mut c_void, &mut length, ptr::null_mut()) != 0 {
+        let count = (length as usize / size_of::<u16>()).min(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..count]).trim_matches('\0').to_lowercase())
+    } else {
+        None
+    }
+}
+
+fn download_direct_media(url: &str, destination: &PathBuf, status: HWND, progress: HWND)
+    -> Result<u64, String> {
+    if destination.exists() {
+        return Err("The destination already exists; choose a different file name.".to_owned());
+    }
+    let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "Choose a valid destination path.".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| format!("Could not create the save folder: {error}"))?;
+    let mut part_name = destination.as_os_str().to_os_string();
+    part_name.push(".part");
+    let part_path = PathBuf::from(part_name);
+    if part_path.exists() {
+        return Err("A temporary download file already exists. Remove it or choose another name.".to_owned());
+    }
+    let url_wide = wide(url);
+    let agent = wide("LinkDrop/0.1");
+    let request_result = (|| -> Result<u64, String> { unsafe {
+        let session = InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_PRECONFIG, ptr::null(), ptr::null(), 0);
+        if session.is_null() { return Err("Could not start the Windows network service.".to_owned()); }
+        let session = InternetHandle(session);
+        let request = InternetOpenUrlW(session.0, url_wide.as_ptr(), ptr::null(), 0,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
+        if request.is_null() { return Err("Could not open this URL. Check the link and try again.".to_owned()); }
+        let request = InternetHandle(request);
+        let status_code = query_number(request.0, HTTP_QUERY_STATUS_CODE).unwrap_or(0);
+        if status_code != 200 && status_code != 206 {
+            return Err(format!("The server returned HTTP status {status_code}."));
+        }
+        let content_type = query_content_type(request.0).unwrap_or_default();
+        if content_type.starts_with("text/html") || content_type.starts_with("application/json")
+            || content_type.starts_with("application/vnd.apple.mpegurl")
+            || content_type.starts_with("application/x-mpegurl") {
+            return Err("This link returned a webpage or playlist, not a media file. Use a direct media-file URL.".to_owned());
+        }
+        let total = query_number(request.0, HTTP_QUERY_CONTENT_LENGTH).map(u64::from);
+        let mut file = File::create(&part_path).map_err(|error| format!("Could not create the output file: {error}"))?;
+        let mut buffer = [0u8; DOWNLOAD_BUFFER_BYTES];
+        let mut received = 0u64;
+        loop {
+            let mut count = 0u32;
+            if InternetReadFile(request.0, buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32, &mut count) == 0 {
+                return Err("The media transfer stopped because the network read failed.".to_owned());
+            }
+            if count == 0 { break; }
+            file.write_all(&buffer[..count as usize])
+                .map_err(|error| format!("Could not write the downloaded file: {error}"))?;
+            received += u64::from(count);
+            let message = if let Some(total) = total.filter(|size| *size > 0) {
+                let percent = ((received.saturating_mul(100) / total).min(100)) as usize;
+                SendMessageW(progress, PBM_SETPOS, percent, 0);
+                format!("Downloading... {percent}% ({:.1} / {:.1} MB)",
+                    received as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+            } else {
+                format!("Downloading... {:.1} MB received", received as f64 / 1_048_576.0)
+            };
+            set_text(status, &message);
+        }
+        file.flush().map_err(|error| format!("Could not finish writing the file: {error}"))?;
+        if received == 0 { return Err("The server returned an empty media file.".to_owned()); }
+        drop(file);
+        Ok(received)
+    } })();
+    match request_result {
+        Ok(bytes) => {
+            if let Err(error) = fs::rename(&part_path, destination) {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("Could not finish the download: {error}"));
+            }
+            Ok(bytes)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&part_path);
+            Err(error)
+        }
+    }
+}
+
+fn find_ytdlp(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Some(path.clone());
+        }
+    }
+    if let Some(path) = std::env::var_os("YT_DLP_PATH") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        for ancestor in executable.ancestors() {
+            let candidate = ancestor.join("bin").join("yt-dlp.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn ytdlp_available(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(path) = find_ytdlp(explicit) {
+        return Some(path);
+    }
+    let check = Command::new("yt-dlp.exe").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if matches!(check, Ok(status) if status.success()) {
+        return Some(PathBuf::from("yt-dlp.exe"));
+    }
+    let check = Command::new("yt-dlp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if matches!(check, Ok(status) if status.success()) {
+        return Some(PathBuf::from("yt-dlp"));
+    }
+    None
+}
+
+fn download_with_ytdlp(url: &str, destination: &PathBuf, gui: Option<(HWND, HWND)>) -> Result<u64, String> {
+    let explicit = None;
+    let Some(engine) = ytdlp_available(explicit) else {
+        if let Some((status, progress)) = gui {
+            return download_direct_media(url, destination, status, progress);
+        }
+        return Err("yt-dlp was not found. Set YT_DLP_PATH or use --yt-dlp-path.".to_owned());
+    };
+
+    if let Some(parent) = destination.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|error| format!("Could not create the save folder: {error}"))?;
+    }
+    if destination.exists() {
+        return Err("The destination already exists; choose another name to avoid overwriting it.".to_owned());
+    }
+
+    let mut command = Command::new(engine);
+    command.arg("--no-playlist")
+        .arg("--no-overwrites")
+        .arg("-f").arg(DEFAULT_FORMAT_SELECTOR)
+        .arg("-o").arg(destination)
+        .arg(url);
+
+    if let Some((status, _)) = gui {
+        unsafe { set_text(status, "Running yt-dlp: downloading the YouTube media..."); }
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit()).stdin(Stdio::inherit());
+    }
+
+    let result = command.status().map_err(|error| format!("Could not run yt-dlp: {error}"))?;
+    if result.success() {
+        if destination.exists() {
+            let size = fs::metadata(destination).map(|metadata| metadata.len()).unwrap_or(0);
+            Ok(size)
+        } else {
+            Ok(0)
+        }
+    } else {
+        Err(format!("yt-dlp exited with status {}.", result.code().map(|code| code.to_string()).unwrap_or_else(|| "unknown".to_owned())))
+    }
+}
+
+fn print_help() {
+    println!("LinkDrop media downloader {}", REFERENCE_CLI_VERSION);
+    println!("Usage:");
+    println!("  linkdrop.exe <URL> [--output <file>] [--format <format>] [--extract-audio] [--audio-format <format>] [--yt-dlp-path <file.exe>] ");
+    println!("  linkdrop.exe --help");
+    println!("  linkdrop.exe --version");
+    println!("  linkdrop.exe --screenshot <file.png>");
+}
+
+fn run_cli(arguments: &[String]) -> i32 {
+    if arguments.is_empty() {
+        return -1;
+    }
+    if arguments.iter().any(|argument| argument == "--help" || argument == "-h") {
+        print_help();
+        return 0;
+    }
+    if arguments.iter().any(|argument| argument == "--version" || argument == "-v") {
+        println!("LinkDrop {}", REFERENCE_CLI_VERSION);
+        return 0;
+    }
+
+    let mut url = None;
+    let mut output = None;
+    let mut format = None;
+    let mut extract_audio = false;
+    let mut audio_format = None;
+    let mut explicit_engine = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--output" | "-o" => {
+                index += 1;
+                if index >= arguments.len() { eprintln!("Missing value for --output."); return CLI_USAGE_ERROR; }
+                output = Some(PathBuf::from(&arguments[index]));
+            }
+            "--format" | "-f" => {
+                index += 1;
+                if index >= arguments.len() { eprintln!("Missing value for --format."); return CLI_USAGE_ERROR; }
+                format = Some(arguments[index].clone());
+            }
+            "--extract-audio" | "-x" => extract_audio = true,
+            "--audio-format" => {
+                index += 1;
+                if index >= arguments.len() { eprintln!("Missing value for --audio-format."); return CLI_USAGE_ERROR; }
+                audio_format = Some(arguments[index].clone());
+            }
+            "--yt-dlp-path" => {
+                index += 1;
+                if index >= arguments.len() { eprintln!("Missing value for --yt-dlp-path."); return CLI_USAGE_ERROR; }
+                explicit_engine = Some(PathBuf::from(&arguments[index]));
+            }
+            "--screenshot" => {
+                index += 1;
+                if index >= arguments.len() { eprintln!("Missing value for --screenshot."); return CLI_USAGE_ERROR; }
+            }
+            argument if argument.starts_with('-') => {
+                eprintln!("Unknown option: {argument}");
+                print_help();
+                return CLI_USAGE_ERROR;
+            }
+            argument => {
+                if url.is_none() { url = Some(argument.to_owned()); }
+            }
+        }
+        index += 1;
+    }
+
+    let Some(url) = url else {
+        eprintln!("A URL is required.");
+        print_help();
+        return CLI_USAGE_ERROR;
+    };
+    let destination = output.unwrap_or_else(|| {
+        let root = std::env::var_os("USERPROFILE").map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        root.join("Downloads").join("media.bin")
+    });
+
+    let Some(engine) = ytdlp_available(explicit_engine.as_ref()) else {
+        eprintln!("yt-dlp was not found. Set YT_DLP_PATH or use --yt-dlp-path.");
+        return CLI_MISSING_YTDLP;
+    };
+    if let Some(parent) = destination.parent().filter(|path| !path.as_os_str().is_empty()) {
+        if let Err(error) = fs::create_dir_all(parent) { eprintln!("Could not create output folder: {error}"); return 1; }
+    }
+
+    let mut command = Command::new(engine);
+    command.arg("--no-playlist").arg("--no-overwrites");
+    if let Some(format) = format {
+        command.arg("-f").arg(format);
+    } else {
+        command.arg("-f").arg(DEFAULT_FORMAT_SELECTOR);
+    }
+    if extract_audio {
+        command.arg("-x");
+        if let Some(audio_format) = audio_format {
+            command.arg("--audio-format").arg(audio_format);
+        }
+    }
+    command.arg("-o").arg(destination).arg(url)
+        .stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("Could not run yt-dlp: {error}");
+            1
+        }
+    }
+}
+
+fn screenshot_path_from_args() -> Option<PathBuf> {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--screenshot" {
+            return arguments.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+fn save_window_png(hwnd: HWND, path: &PathBuf) -> Result<(), String> {
+    unsafe {
+        let mut rect: Rect = zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return Err("Could not read the app window bounds.".to_owned());
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return Err("The app window has no drawable area.".to_owned());
+        }
+        let screen_dc = GetDC(ptr::null_mut());
+        if screen_dc.is_null() { return Err("Could not access the display.".to_owned()); }
+        let memory_dc = CreateCompatibleDC(screen_dc);
+        if memory_dc.is_null() {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err("Could not prepare the screenshot surface.".to_owned());
+        }
+        let mut info: BitmapInfo = zeroed();
+        info.header = BitmapInfoHeader {
+            size: size_of::<BitmapInfoHeader>() as u32,
+            width,
+            height: -height,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            image_size: (width as u32).saturating_mul(height as u32).saturating_mul(4),
+            x_pixels_per_meter: 0,
+            y_pixels_per_meter: 0,
+            colors_used: 0,
+            colors_important: 0,
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let bitmap = CreateDIBSection(screen_dc, &info, 0, &mut bits, ptr::null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            DeleteDC(memory_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err("Could not allocate screenshot pixels.".to_owned());
+        }
+        let old_bitmap = SelectObject(memory_dc, bitmap);
+        let printed = PrintWindow(hwnd, memory_dc, 2);
+        GdiFlush();
+        SelectObject(memory_dc, old_bitmap);
+        DeleteDC(memory_dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+        if printed == 0 {
+            DeleteObject(bitmap);
+            return Err("Windows could not render the app window into the screenshot.".to_owned());
+        }
+        let pixel_bytes = std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4);
+        let result = encode_png(width as usize, height as usize, pixel_bytes)
+            .and_then(|png| {
+                if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|error| format!("Could not create the screenshot folder: {error}"))?;
+                }
+                fs::write(path, png).map_err(|error| format!("Could not save the screenshot: {error}"))
+            });
+        DeleteObject(bitmap);
+        result
+    }
+}
+
+fn encode_png(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = width.checked_mul(height).and_then(|size| size.checked_mul(4))
+        .ok_or_else(|| "Screenshot dimensions are too large.".to_owned())?;
+    if bgra.len() != expected { return Err("Screenshot pixel data has an unexpected size.".to_owned()); }
+    let mut raw = Vec::with_capacity(height * (width * 4 + 1));
+    for row in bgra.chunks_exact(width * 4) {
+        raw.push(0);
+        for pixel in row.chunks_exact(4) {
+            raw.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0;
+    while offset < raw.len() {
+        let length = (raw.len() - offset).min(65_535);
+        let final_block = offset + length == raw.len();
+        zlib.push(if final_block { 1 } else { 0 });
+        let len = length as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + length]);
+        offset += length;
+    }
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&(width as u32).to_be_bytes());
+    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &header);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    output.extend_from_slice(kind);
+    output.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in kind.iter().chain(data) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    output.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn run() -> Result<(), String> {
+    unsafe {
+        let screenshot_path = screenshot_path_from_args();
+        let instance = GetModuleHandleW(ptr::null());
+        let class_name = wide("LinkDropWindowClass");
+        let window_title = wide("LinkDrop | Media Downloader");
+        BACKGROUND_BRUSH = CreateSolidBrush(0x0017202A);
+        EDIT_BRUSH = CreateSolidBrush(0x00232F3D);
+        let class = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0x0002 | 0x0001,
+            wnd_proc: Some(window_proc),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance,
+            icon: ptr::null_mut(),
+            cursor: LoadCursorW(ptr::null_mut(), 32_512usize as *const u16),
+            background: BACKGROUND_BRUSH,
+            menu_name: ptr::null(),
+            class_name: class_name.as_ptr(),
+            icon_small: ptr::null_mut(),
+        };
+        if RegisterClassExW(&class) == 0 {
+            return Err("Could not register the application window.".to_owned());
+        }
+        let mut state = Box::new(WindowState::new());
+        let hwnd = CreateWindowExW(0, class_name.as_ptr(), window_title.as_ptr(),
+            WS_OVERLAPPEDWINDOW, 0x80000000u32 as i32, 0x80000000u32 as i32,
+            960, 700, ptr::null_mut(), ptr::null_mut(), instance,
+            &mut *state as *mut WindowState as *mut c_void);
+        if hwnd.is_null() { return Err("Could not create the application window.".to_owned()); }
+        if let Some(path) = screenshot_path {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, 1usize as HWND, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            for _ in 0..120 {
+                InvalidateRect(hwnd, ptr::null(), 1);
+                UpdateWindow(hwnd);
+                Sleep(8);
+            }
+            save_window_png(hwnd, &path)?;
+            PostQuitMessage(0);
+        } else {
+            ShowWindow(hwnd, 5);
+            UpdateWindow(hwnd);
+        }
+        let mut message: Msg = zeroed();
+        loop {
+            let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
+            if result <= 0 { break; }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if !arguments.is_empty() {
+        if arguments[0] == "--help" || arguments[0] == "-h" || arguments[0] == "--version"
+            || arguments[0] == "-v" || arguments[0].starts_with("http://")
+            || arguments[0].starts_with("https://") || arguments[0] == "--format"
+            || arguments[0] == "-f" || arguments[0] == "--output" || arguments[0] == "-o"
+            || arguments[0] == "--extract-audio" || arguments[0] == "-x"
+            || arguments[0] == "--audio-format" || arguments[0] == "--yt-dlp-path"
+        {
+            if arguments[0] != "--screenshot" {
+                std::process::exit(run_cli(&arguments));
+            }
+        }
+    }
+
+    if let Err(error) = run() {
+        let message = wide(&error);
+        let caption = wide("LinkDrop");
+        unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), caption.as_ptr(), 0x10); }
+    }
+}
