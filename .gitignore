@@ -11,6 +11,9 @@
 *.dmp
 /bin/
 /zip-files/
+/MECHANICS.md
+/mechanics.json
+/mechanics.zip
 
 # Local environment and secrets
 .env
