@@ -24,7 +24,13 @@ const DOWNLOAD_TIMER_ID: usize = 1;
 const PREVIEW_DEBOUNCE_TIMER_ID: usize = 2;
 const PREVIEW_POLL_TIMER_ID: usize = 3;
 const URL_CONTROL_ID: usize = 101;
+const FOLDER_CONTROL_ID: usize = 102;
+const BROWSE_CONTROL_ID: usize = 103;
 const EN_CHANGE: usize = 0x0300;
+const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_SETFONT: u32 = 0x0030;
@@ -136,6 +142,18 @@ struct CreateStructW {
     name: *const u16,
     class: *const u16,
     ex_style: u32,
+}
+
+#[repr(C)]
+struct BrowseInfoW {
+    owner: HWND,
+    root: *mut c_void,
+    display_name: *mut u16,
+    title: *const u16,
+    flags: u32,
+    callback: Option<unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32>,
+    parameter: LPARAM,
+    image: i32,
 }
 
 #[repr(C)]
@@ -313,6 +331,19 @@ extern "system" {
 #[link(name = "ole32")]
 extern "system" {
     fn CoTaskMemFree(memory: *mut c_void);
+    fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *mut c_void;
+    fn SHGetPathFromIDListEx(
+        item: *mut c_void,
+        path: *mut u16,
+        path_length: u32,
+        flags: u32,
+    ) -> BOOL;
 }
 
 #[link(name = "wininet")]
@@ -367,7 +398,9 @@ struct PreviewEvent {
 
 struct WindowState {
     url: HWND,
+    folder: HWND,
     destination: HWND,
+    browse: HWND,
     status: HWND,
     download: HWND,
     progress: HWND,
@@ -383,7 +416,9 @@ impl WindowState {
     fn new() -> Self {
         Self {
             url: ptr::null_mut(),
+            folder: ptr::null_mut(),
             destination: ptr::null_mut(),
+            browse: ptr::null_mut(),
             status: ptr::null_mut(),
             download: ptr::null_mut(),
             progress: ptr::null_mut(),
@@ -424,6 +459,94 @@ unsafe fn set_text(hwnd: HWND, text: &str) {
         InvalidateRect(hwnd, &rect, 1);
     }
     UpdateWindow(hwnd);
+}
+
+fn choose_download_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
+    unsafe {
+        let init_result = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        if init_result < 0 && init_result != RPC_E_CHANGED_MODE {
+            return Err(format!(
+                "Could not initialize the folder picker (0x{:08X}).",
+                init_result as u32
+            ));
+        }
+        let uninitialize = init_result >= 0;
+
+        let title = wide("Choose where downloaded files should be saved");
+        let mut display_name = [0u16; 260];
+        let mut info = BrowseInfoW {
+            owner,
+            root: ptr::null_mut(),
+            display_name: display_name.as_mut_ptr(),
+            title: title.as_ptr(),
+            flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            callback: None,
+            parameter: 0,
+            image: 0,
+        };
+        let item = SHBrowseForFolderW(&mut info);
+        let result = if item.is_null() {
+            Ok(None)
+        } else {
+            let mut path = vec![0u16; 32_768];
+            let found_path =
+                SHGetPathFromIDListEx(item, path.as_mut_ptr(), path.len() as u32, 0) != 0;
+            CoTaskMemFree(item);
+            if !found_path {
+                Err("Windows could not read the selected folder path.".to_owned())
+            } else {
+                let length = path
+                    .iter()
+                    .position(|character| *character == 0)
+                    .unwrap_or(path.len());
+                Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+                    &path[..length],
+                ))))
+            }
+        };
+
+        if uninitialize {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn refresh_filename_preview(hwnd: HWND, state: &mut WindowState) {
+    if state.folder.is_null() || state.url.is_null() || state.destination.is_null() {
+        return;
+    }
+
+    let entered_folder = get_text(state.folder);
+    let entered_folder = entered_folder.trim();
+    if !entered_folder.is_empty() {
+        state.download_folder = PathBuf::from(entered_folder);
+    }
+
+    state.preview_request_id = state.preview_request_id.wrapping_add(1);
+    state.preview_events = None;
+    KillTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID);
+    KillTimer(hwnd, PREVIEW_POLL_TIMER_ID);
+
+    if entered_folder.is_empty() {
+        set_text(state.destination, "Enter or choose a download folder");
+        return;
+    }
+
+    let url = get_text(state.url).trim().to_owned();
+    let folder = state.download_folder.clone();
+    if url.is_empty() {
+        set_text(state.destination, "Paste a link to preview its file name");
+    } else if is_youtube_url(&url) {
+        set_text(
+            state.destination,
+            &format!("{}\\Looking up video title...", folder.display()),
+        );
+        SetTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID, 450, None);
+    } else {
+        let preview = direct_media_preview_path(&url, &folder);
+        set_text(state.destination, &preview.to_string_lossy());
+    }
 }
 
 unsafe fn create_control(
@@ -555,25 +678,57 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     let url_hint = wide("https://example.com/media.mp4");
     SendMessageW(state.url, 0x1501, 1, url_hint.as_ptr() as LPARAM);
 
-    let path_label = label("DOWNLOAD LOCATION", 60, 290, 420, 24);
+    let path_label = label("DOWNLOAD FOLDER", 60, 290, 420, 24);
     apply_font(path_label, state.normal_font);
 
     let default_path = state.download_folder.to_string_lossy().into_owned();
 
-    state.destination = create_control(
+    state.folder = create_control(
         hwnd,
         "EDIT",
         &default_path,
-        edit_style | ES_READONLY,
+        edit_style,
         WS_EX_CLIENTEDGE,
         60,
         319,
-        820,
+        680,
         42,
+        FOLDER_CONTROL_ID,
+        instance,
+    );
+    apply_font(state.folder, state.normal_font);
+
+    state.browse = create_control(
+        hwnd,
+        "BUTTON",
+        "Browse...",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        0,
+        755,
+        319,
+        125,
+        42,
+        BROWSE_CONTROL_ID,
+        instance,
+    );
+    apply_font(state.browse, state.normal_font);
+
+    let save_as_label = label("FILE PREVIEW", 60, 373, 420, 24);
+    apply_font(save_as_label, state.normal_font);
+
+    state.destination = create_control(
+        hwnd,
+        "EDIT",
+        "Paste a link to preview its file name",
+        edit_style | ES_READONLY,
+        WS_EX_CLIENTEDGE,
+        60,
+        401,
+        820,
+        38,
         0,
         instance,
     );
-
     apply_font(state.destination, state.normal_font);
 
     state.download = create_control(
@@ -583,7 +738,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0,
         60,
-        394,
+        465,
         190,
         48,
         100,
@@ -599,7 +754,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
         WS_CHILD | WS_VISIBLE,
         0,
         60,
-        467,
+        523,
         820,
         18,
         0,
@@ -615,7 +770,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
         WS_CHILD | WS_VISIBLE,
         0,
         60,
-        501,
+        555,
         820,
         28,
         0,
@@ -627,7 +782,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     let note = label(
         "YouTube downloads use yt-dlp; other supported links must point directly to a media file.",
         60,
-        547,
+        600,
         820,
         28,
     );
@@ -638,7 +793,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
         "Reference CLI build {REFERENCE_CLI_VERSION}  ·  Your download stays on your device."
     );
 
-    let footer = label(&footer_text, 60, 607, 820, 24);
+    let footer = label(&footer_text, 60, 636, 820, 24);
     apply_font(footer, state.normal_font);
 }
 
@@ -722,31 +877,23 @@ unsafe extern "system" fn window_proc(
             let control_id = w_param & 0xFFFF;
             let notification_code = (w_param >> 16) & 0xFFFF;
 
-            if control_id == URL_CONTROL_ID
+            if (control_id == URL_CONTROL_ID || control_id == FOLDER_CONTROL_ID)
                 && notification_code == EN_CHANGE
                 && !state_ptr.is_null()
             {
-                let state = &mut *state_ptr;
-                state.preview_request_id = state.preview_request_id.wrapping_add(1);
-                state.preview_events = None;
-                KillTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID);
-                KillTimer(hwnd, PREVIEW_POLL_TIMER_ID);
+                refresh_filename_preview(hwnd, &mut *state_ptr);
+                return 0;
+            }
 
-                let url = get_text(state.url).trim().to_owned();
-                if url.is_empty() {
-                    set_text(state.destination, &state.download_folder.to_string_lossy());
-                } else if is_youtube_url(&url) {
-                    set_text(
-                        state.destination,
-                        &format!(
-                            "{}\\Looking up video title...",
-                            state.download_folder.display()
-                        ),
-                    );
-                    SetTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID, 450, None);
-                } else {
-                    let preview = direct_media_preview_path(&url, &state.download_folder);
-                    set_text(state.destination, &preview.to_string_lossy());
+            if control_id == BROWSE_CONTROL_ID && !state_ptr.is_null() {
+                match choose_download_folder(hwnd) {
+                    Ok(Some(folder)) => {
+                        (*state_ptr).download_folder = folder.clone();
+                        let folder_control = (*state_ptr).folder;
+                        set_text(folder_control, &folder.to_string_lossy());
+                    }
+                    Ok(None) => {}
+                    Err(error) => set_text((*state_ptr).status, &error),
                 }
                 return 0;
             }
@@ -758,7 +905,13 @@ unsafe extern "system" fn window_proc(
                 }
 
                 let url = get_text(state.url).trim().to_owned();
-                let destination = state.download_folder.clone();
+                let folder_text = get_text(state.folder);
+                let folder_text = folder_text.trim();
+                if folder_text.is_empty() {
+                    set_text(state.status, "Choose or enter a download folder first.");
+                    return 0;
+                }
+                let destination = PathBuf::from(folder_text);
 
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     set_text(
@@ -768,6 +921,8 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 EnableWindow(state.url, 0);
+                EnableWindow(state.folder, 0);
+                EnableWindow(state.browse, 0);
                 EnableWindow(state.destination, 0);
                 EnableWindow(state.download, 0);
                 SendMessageW(state.progress, PBM_SETPOS, 0, 0);
@@ -778,6 +933,8 @@ unsafe extern "system" fn window_proc(
                 if SetTimer(hwnd, DOWNLOAD_TIMER_ID, 100, None) == 0 {
                     state.download_events = None;
                     EnableWindow(state.url, 1);
+                    EnableWindow(state.folder, 1);
+                    EnableWindow(state.browse, 1);
                     EnableWindow(state.destination, 1);
                     EnableWindow(state.download, 1);
                     set_text(state.status, "Could not start download progress updates.");
@@ -785,12 +942,21 @@ unsafe extern "system" fn window_proc(
                 }
 
                 thread::spawn(move || {
-                    let result = if is_youtube_url(&url) {
-                        download_with_ytdlp(&url, &destination, &sender)
-                    } else {
-                        let mut requested_destination = destination;
-                        download_direct_media(&url, &mut requested_destination, &sender)
-                    };
+                    let result = fs::create_dir_all(&destination)
+                        .map_err(|error| {
+                            format!(
+                                "Could not create the download folder '{}': {error}",
+                                destination.display()
+                            )
+                        })
+                        .and_then(|()| {
+                            if is_youtube_url(&url) {
+                                download_with_ytdlp(&url, &destination, &sender)
+                            } else {
+                                let mut requested_destination = destination;
+                                download_direct_media(&url, &mut requested_destination, &sender)
+                            }
+                        });
                     let _ = sender.send(DownloadEvent::Finished(result));
                 });
 
@@ -896,6 +1062,8 @@ unsafe extern "system" fn window_proc(
                         KillTimer(hwnd, DOWNLOAD_TIMER_ID);
                         state.download_events = None;
                         EnableWindow(state.url, 1);
+                        EnableWindow(state.folder, 1);
+                        EnableWindow(state.browse, 1);
                         EnableWindow(state.destination, 1);
                         EnableWindow(state.download, 1);
 
@@ -2179,7 +2347,7 @@ fn run() -> Result<(), String> {
             0x80000000u32 as i32,
             0x80000000u32 as i32,
             960,
-            700,
+            720,
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -2294,8 +2462,15 @@ mod naming_tests {
     }
 
     #[test]
-    fn direct_media_preview_uses_url_filename_and_extension() {
-        let folder = PathBuf::from("C:\\Users\\Test\\Downloads");
+    fn youtube_output_template_uses_the_selected_folder() {
+        let folder = PathBuf::from("C:\\Users\\Test\\Videos");
+        let output = ytdlp_output_template(&folder);
+        assert_eq!(output, folder.join("%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn direct_media_preview_uses_url_filename_and_custom_folder() {
+        let folder = PathBuf::from("C:\\Users\\Test\\Videos");
         let preview = direct_media_preview_path(
             "https://media.example.test/clips/Field%20trip.mp4?token=hidden",
             &folder,
