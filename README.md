@@ -42,7 +42,13 @@ set "YT_DLP_PATH=C:\Tools\yt-dlp.exe"
 
 ## 3. Download a YouTube video
 
-With yt-dlp available through one of the methods above, run:
+With yt-dlp available through one of the methods above, run this command; LinkDrop saves the video in your Downloads folder using the video's title and the detected file extension:
+
+```bat
+target\debug\linkdrop.exe "https://www.youtube.com/watch?v=VIDEO_ID"
+```
+
+You can optionally choose a name while still allowing yt-dlp to select the extension:
 
 ```bat
 target\debug\linkdrop.exe "https://www.youtube.com/watch?v=VIDEO_ID" --output "%USERPROFILE%\Downloads\my-video.%(ext)s"
@@ -79,4 +85,4 @@ The app forwards yt-dlp's progress and error messages to CMD and returns its exi
 
 ## Desktop window
 
-Run `target\debug\linkdrop.exe` with no arguments to open the desktop window. Paste a direct YouTube/video link and choose the output path. To save audio from CMD, use `-x` and `--audio-format` as shown above.
+Run `target\debug\linkdrop.exe` with no arguments to open the desktop window. Paste a YouTube video link to download through yt-dlp, or use a direct media-file link for other sources. YouTube downloads use the video's title and detected extension; yt-dlp must be installed as described above. For direct media links, leaving the optional save field blank saves in Downloads with a name and extension inferred from the server's filename, media type, or link. If a name already exists, the app adds a number instead of overwriting it. You can enter a folder to save elsewhere, or provide a full file path if you want to choose the name. To save audio from CMD, use `-x` and `--audio-format` as shown above.
