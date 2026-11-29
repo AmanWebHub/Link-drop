@@ -1198,10 +1198,92 @@ fn choose_download_path(
     Err("Could not find an unused automatic filename in the download folder.".to_owned())
 }
 
+fn decode_basic_html_entities(value: &str) -> String {
+    value.replace("&amp;", "&").replace("&#38;", "&")
+        .replace("&quot;", "\"").replace("&#39;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">")
+}
+
+fn resolve_page_link(base: &str, link: &str) -> Option<String> {
+    let link = decode_basic_html_entities(link.trim().trim_matches(['\'', '"']));
+    if link.is_empty() || link.starts_with('#') || link.starts_with("javascript:")
+        || link.starts_with("mailto:") || link.starts_with("data:") { return None; }
+    if link.starts_with("https://") || link.starts_with("http://") { return Some(link); }
+    let scheme_end = base.find("://")?;
+    let authority_start = scheme_end + 3;
+    let authority_end = base[authority_start..].find('/').map(|i| authority_start + i)
+        .unwrap_or(base.len());
+    let origin = &base[..authority_end];
+    if link.starts_with("//") { return Some(format!("{}:{}", &base[..scheme_end], link)); }
+    if link.starts_with('/') { return Some(format!("{origin}{link}")); }
+    let path_end = base.find(['?', '#']).unwrap_or(base.len());
+    let path = &base[..path_end];
+    let directory_end = path.rfind('/').filter(|index| *index >= authority_end)
+        .unwrap_or(authority_end);
+    Some(format!("{}/{}", &base[..directory_end], link))
+}
+
+fn extract_download_link(page_url: &str, html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut candidates: Vec<(i32, String)> = Vec::new();
+    let extensions = [".exe", ".msi", ".zip", ".7z", ".rar", ".pdf", ".dmg", ".iso", ".msix", ".cab", ".mp4", ".mp3", ".apk"];
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("<a") {
+        let start = offset + rel;
+        let Some(end_rel) = lower[start..].find('>') else { break; };
+        let end = start + end_rel;
+        let tag = &html[start..=end];
+        let tag_lower = &lower[start..=end];
+        if let Some(href_pos) = tag_lower.find("href") {
+            let after = &tag[href_pos + 4..];
+            if let Some(eq) = after.find('=') {
+                let raw = after[eq + 1..].trim_start();
+                let quote = raw.chars().next().unwrap_or(' ');
+                let value = if quote == '\'' || quote == '"' {
+                    raw[1..].find(quote).map(|n| &raw[1..1+n])
+                } else { raw.split(|c: char| c.is_whitespace() || c == '>').next() };
+                if let Some(value) = value {
+                    if let Some(resolved) = resolve_page_link(page_url, value) {
+                        let path = resolved.split(['?', '#']).next().unwrap_or(&resolved).to_ascii_lowercase();
+                        let has_file_ext = extensions.iter().any(|ext| path.ends_with(ext));
+                        let download_attr = tag_lower.contains("download");
+                        let label = tag_lower.contains("download") || tag_lower.contains("installer")
+                            || tag_lower.contains("here") || tag_lower.contains("click");
+                        if has_file_ext || download_attr {
+                            let score = if has_file_ext { 100 } else { 20 } + if label { 10 } else { 0 };
+                            candidates.push((score, resolved));
+                        }
+                    }
+                }
+            }
+        }
+        offset = end + 1;
+        if offset >= lower.len() { break; }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((_, url)) = candidates.into_iter().next() { return Some(url); }
+    // Handle common meta-refresh landing pages.
+    if let Some(pos) = lower.find("url=") {
+        let raw = html[pos + 4..].trim_start().trim_start_matches(['\'', '"']);
+        let value = raw.split(['\'', '"', ';', '>']).next().unwrap_or("").trim();
+        if let Some(url) = resolve_page_link(page_url, value) { return Some(url); }
+    }
+    None
+}
+
 fn download_direct_file(
     url: &str,
     requested_destination: &mut PathBuf,
     events: &Sender<DownloadEvent>,
+) -> Result<(u64, PathBuf), String> {
+    download_direct_file_inner(url, requested_destination, events, 0)
+}
+
+fn download_direct_file_inner(
+    url: &str,
+    requested_destination: &mut PathBuf,
+    events: &Sender<DownloadEvent>,
+    redirect_depth: usize,
 ) -> Result<(u64, PathBuf), String> {
     if !requested_destination.as_os_str().is_empty()
         && requested_destination.exists()
@@ -1210,6 +1292,10 @@ fn download_direct_file(
         return Err("The destination already exists; choose a different file name.".to_owned());
     }
     let mut temporary_path = None;
+    // If this URL is an HTML landing page, the recursive call owns the actual
+    // temporary file and final rename. Do not run this outer invocation's
+    // temporary-file finalizer a second time.
+    let mut delegated_download = false;
     let url_wide = wide(url);
     let agent = wide("LinkDrop/0.1");
 
@@ -1237,8 +1323,33 @@ fn download_direct_file(
                 .unwrap_or_default().to_lowercase();
             let content_disposition = query_header(request.0, HTTP_QUERY_CONTENT_DISPOSITION)
                 .unwrap_or_default();
-            if content_type.starts_with("text/html")
-                || content_type.starts_with("application/json")
+            if content_type.starts_with("text/html") {
+                if redirect_depth >= 3 {
+                    return Err("This download page contains too many intermediate pages. Open the final file link directly.".to_owned());
+                }
+                let mut html_bytes = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let mut count = 0u32;
+                    if InternetReadFile(request.0, chunk.as_mut_ptr() as *mut c_void,
+                        chunk.len() as u32, &mut count) == 0 {
+                        return Err("Could not read the download page.".to_owned());
+                    }
+                    if count == 0 { break; }
+                    if html_bytes.len().saturating_add(count as usize) > 2 * 1024 * 1024 {
+                        return Err("The download page is too large to inspect safely. Open the final file link directly.".to_owned());
+                    }
+                    html_bytes.extend_from_slice(&chunk[..count as usize]);
+                }
+                let html = String::from_utf8_lossy(&html_bytes);
+                let next_url = extract_download_link(url, &html).ok_or_else(||
+                    "This page does not expose a recognizable direct file link. It may require browser JavaScript, cookies, or a manual click.".to_owned())?;
+                drop(request);
+                drop(session);
+                delegated_download = true;
+                return download_direct_file_inner(&next_url, requested_destination, events, redirect_depth + 1);
+            }
+            if content_type.starts_with("application/json")
                 || content_type.starts_with("application/vnd.apple.mpegurl")
                 || content_type.starts_with("application/x-mpegurl")
             {
@@ -1303,6 +1414,11 @@ fn download_direct_file(
     })();
 
     match request_result {
+        Ok((bytes, saved_path)) if delegated_download => {
+            // The recursive invocation has already completed the .part -> final
+            // rename and updated requested_destination.
+            Ok((bytes, saved_path))
+        }
         Ok((bytes, saved_path)) => {
             let Some(part_path) = temporary_path else {
                 return Err("The temporary download path was not prepared.".to_owned());
@@ -1892,6 +2008,25 @@ mod naming_tests {
         assert_eq!(parse_json_url(r#"{"url":"https://example.com/a.zip"}"#),
                    Ok("https://example.com/a.zip".to_string()));
         assert!(parse_json_url("not json").is_err());
+    }
+
+    #[test]
+    fn resolves_relative_download_links_from_landing_pages() {
+        let html = r#"<html><a class="download" href="/files/setup.exe?token=abc">Download</a></html>"#;
+        assert_eq!(extract_download_link("https://example.test/postdownload.html", html),
+                   Some("https://example.test/files/setup.exe?token=abc".to_string()));
+    }
+
+    #[test]
+    fn resolves_relative_paths_and_html_ampersands() {
+        let html = r#"<a href="files/archive.zip?a=1&amp;b=2">Download</a>"#;
+        assert_eq!(extract_download_link("https://example.test/download/page.html", html),
+                   Some("https://example.test/download/files/archive.zip?a=1&b=2".to_string()));
+    }
+
+    #[test]
+    fn does_not_guess_a_file_when_landing_page_has_no_direct_link() {
+        assert_eq!(extract_download_link("https://example.test/page", "<html><p>Please wait</p></html>"), None);
     }
 
     #[test]

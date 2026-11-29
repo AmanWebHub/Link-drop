@@ -86,3 +86,10 @@ The app forwards yt-dlp's progress and error messages to CMD and returns its exi
 ## Desktop window
 
 Run `target\debug\linkdrop.exe` with no arguments to open the desktop window. Paste a YouTube video link to download through yt-dlp, or use a direct media-file link for other sources. The editable **DOWNLOAD FOLDER** field starts at your Windows Downloads folder; type a different folder or choose one with **Browse...**. The app creates the chosen folder automatically when a download starts if it does not exist. The read-only **FILE PREVIEW** shows a full file path: direct links use a safe name based on the URL, while YouTube links asynchronously show the title and extension yt-dlp detects. It updates for each new link and changes to the exact saved path after completion. YouTube files are saved directly in the chosen folder with Windows-safe filenames; the app does not create per-video folders. Direct media filenames come from the server's suggested name or URL, with the media type used to choose the extension; if a name already exists, the app adds a number rather than overwriting it. YouTube progress updates from yt-dlp's marked progress output, with 100% shown only after a successful download. To save audio from CMD, use `-x` and `--audio-format` as shown above.
+
+
+## Landing-page download links
+
+The desktop downloader now makes up to three additional attempts when a URL returns an HTML page instead of a file. It scans ordinary anchor links for common downloadable file types (such as EXE, MSI, ZIP, RAR, PDF, ISO, MP4, and APK), supports absolute, root-relative, and page-relative links, and follows common meta-refresh targets. It then downloads the discovered URL through the existing transfer engine. HTML inspection is limited to 2 MiB per page.
+
+This is a generic best-effort resolver, not a full browser engine. It cannot execute page JavaScript or automatically reuse browser login sessions/cookies, submit site-specific POST forms, or access page-created `blob:` URLs. Sites that require those mechanisms still need browser-assisted support or a direct download URL.
