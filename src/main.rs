@@ -1,18 +1,13 @@
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
 
-const REFERENCE_CLI_VERSION: &str = "2026.11.23";
-const CLI_USAGE_ERROR: i32 = 2;
-const CLI_MISSING_YTDLP: i32 = 127;
 const DOWNLOAD_BUFFER_BYTES: usize = 64 * 1024;
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
@@ -21,8 +16,6 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const DOWNLOAD_TIMER_ID: usize = 1;
-const PREVIEW_DEBOUNCE_TIMER_ID: usize = 2;
-const PREVIEW_POLL_TIMER_ID: usize = 3;
 const URL_CONTROL_ID: usize = 101;
 const FOLDER_CONTROL_ID: usize = 102;
 const BROWSE_CONTROL_ID: usize = 103;
@@ -59,7 +52,6 @@ const HTTP_QUERY_STATUS_CODE: u32 = 19;
 const HTTP_QUERY_CONTENT_DISPOSITION: u32 = 47;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
 const ES_READONLY: u32 = 0x0800;
-const YTDLP_PROGRESS_MARKER: &str = "LINKDROP_PROGRESS:";
 
 #[repr(C)]
 struct Guid {
@@ -391,11 +383,6 @@ enum DownloadEvent {
     Finished(Result<(u64, PathBuf), String>),
 }
 
-struct PreviewEvent {
-    request_id: u64,
-    filename: Result<String, String>,
-}
-
 struct WindowState {
     url: HWND,
     folder: HWND,
@@ -408,8 +395,6 @@ struct WindowState {
     heading_font: HFONT,
     download_folder: PathBuf,
     download_events: Option<Receiver<DownloadEvent>>,
-    preview_events: Option<Receiver<PreviewEvent>>,
-    preview_request_id: u64,
 }
 
 impl WindowState {
@@ -426,8 +411,6 @@ impl WindowState {
             heading_font: ptr::null_mut(),
             download_folder: download_folder(),
             download_events: None,
-            preview_events: None,
-            preview_request_id: 0,
         }
     }
 }
@@ -512,7 +495,7 @@ fn choose_download_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
     }
 }
 
-unsafe fn refresh_filename_preview(hwnd: HWND, state: &mut WindowState) {
+unsafe fn refresh_filename_preview(state: &mut WindowState) {
     if state.folder.is_null() || state.url.is_null() || state.destination.is_null() {
         return;
     }
@@ -523,11 +506,6 @@ unsafe fn refresh_filename_preview(hwnd: HWND, state: &mut WindowState) {
         state.download_folder = PathBuf::from(entered_folder);
     }
 
-    state.preview_request_id = state.preview_request_id.wrapping_add(1);
-    state.preview_events = None;
-    KillTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID);
-    KillTimer(hwnd, PREVIEW_POLL_TIMER_ID);
-
     if entered_folder.is_empty() {
         set_text(state.destination, "Enter or choose a download folder");
         return;
@@ -537,14 +515,8 @@ unsafe fn refresh_filename_preview(hwnd: HWND, state: &mut WindowState) {
     let folder = state.download_folder.clone();
     if url.is_empty() {
         set_text(state.destination, "Paste a link to preview its file name");
-    } else if is_youtube_url(&url) {
-        set_text(
-            state.destination,
-            &format!("{}\\Looking up video title...", folder.display()),
-        );
-        SetTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID, 450, None);
     } else {
-        let preview = direct_media_preview_path(&url, &folder);
+        let preview = direct_file_preview_path(&url, &folder);
         set_text(state.destination, &preview.to_string_lossy());
     }
 }
@@ -641,14 +613,14 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
         )
     };
 
-    let badge = label("LINKDROP  /  DIRECT MEDIA", 58, 34, 400, 25);
+    let badge = label("LINKDROP  /  DIRECT FILE DOWNLOAD", 58, 34, 400, 25);
     apply_font(badge, state.normal_font);
 
-    let heading = label("Save a media link", 58, 74, 780, 48);
+    let heading = label("Save a direct file link", 58, 74, 780, 48);
     apply_font(heading, state.heading_font);
 
     let intro = label(
-        "Download a YouTube video or a direct media-file URL to your computer.",
+        "Download a file from a direct HTTP or HTTPS URL to your computer.",
         60,
         127,
         790,
@@ -656,7 +628,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     );
     apply_font(intro, state.normal_font);
 
-    let url_label = label("MEDIA URL", 60, 192, 260, 24);
+    let url_label = label("FILE URL", 60, 192, 260, 24);
     apply_font(url_label, state.normal_font);
 
     state.url = create_control(
@@ -675,7 +647,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
 
     apply_font(state.url, state.normal_font);
 
-    let url_hint = wide("https://example.com/media.mp4");
+    let url_hint = wide("https://example.com/file.zip");
     SendMessageW(state.url, 0x1501, 1, url_hint.as_ptr() as LPARAM);
 
     let path_label = label("DOWNLOAD FOLDER", 60, 290, 420, 24);
@@ -734,7 +706,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     state.download = create_control(
         hwnd,
         "BUTTON",
-        "Download media",
+        "Download file",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0,
         60,
@@ -766,7 +738,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     state.status = create_control(
         hwnd,
         "STATIC",
-        "Ready. Paste a direct media-file URL to begin.",
+        "Ready. Paste a direct file URL to begin.",
         WS_CHILD | WS_VISIBLE,
         0,
         60,
@@ -780,7 +752,7 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     apply_font(state.status, state.normal_font);
 
     let note = label(
-        "YouTube downloads use yt-dlp; other supported links must point directly to a media file.",
+        "Only direct HTTP/HTTPS file links are supported. Webpages, JSON responses, and playlists are rejected.",
         60,
         600,
         820,
@@ -789,11 +761,9 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
 
     apply_font(note, state.normal_font);
 
-    let footer_text = format!(
-        "Reference CLI build {REFERENCE_CLI_VERSION}  ·  Your download stays on your device."
-    );
+    let footer_text = "LinkDrop  ·  Your download stays on your device.";
 
-    let footer = label(&footer_text, 60, 636, 820, 24);
+    let footer = label(footer_text, 60, 636, 820, 24);
     apply_font(footer, state.normal_font);
 }
 
@@ -881,7 +851,7 @@ unsafe extern "system" fn window_proc(
                 && notification_code == EN_CHANGE
                 && !state_ptr.is_null()
             {
-                refresh_filename_preview(hwnd, &mut *state_ptr);
+                refresh_filename_preview(&mut *state_ptr);
                 return 0;
             }
 
@@ -914,10 +884,7 @@ unsafe extern "system" fn window_proc(
                 let destination = PathBuf::from(folder_text);
 
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    set_text(
-                        state.status,
-                        "Enter a complete HTTP or HTTPS media-file URL.",
-                    );
+                    set_text(state.status, "Enter a complete HTTP or HTTPS file URL.");
                     return 0;
                 }
                 EnableWindow(state.url, 0);
@@ -926,7 +893,7 @@ unsafe extern "system" fn window_proc(
                 EnableWindow(state.destination, 0);
                 EnableWindow(state.download, 0);
                 SendMessageW(state.progress, PBM_SETPOS, 0, 0);
-                set_text(state.status, "Connecting to the media server...");
+                set_text(state.status, "Connecting to the file server...");
 
                 let (sender, receiver) = mpsc::channel();
                 state.download_events = Some(receiver);
@@ -950,12 +917,8 @@ unsafe extern "system" fn window_proc(
                             )
                         })
                         .and_then(|()| {
-                            if is_youtube_url(&url) {
-                                download_with_ytdlp(&url, &destination, &sender)
-                            } else {
-                                let mut requested_destination = destination;
-                                download_direct_media(&url, &mut requested_destination, &sender)
-                            }
+                            let mut requested_destination = destination;
+                            download_direct_file(&url, &mut requested_destination, &sender)
                         });
                     let _ = sender.send(DownloadEvent::Finished(result));
                 });
@@ -964,82 +927,6 @@ unsafe extern "system" fn window_proc(
             } else {
                 DefWindowProcW(hwnd, message, w_param, l_param)
             }
-        }
-
-        WM_TIMER if w_param == PREVIEW_DEBOUNCE_TIMER_ID && !state_ptr.is_null() => {
-            KillTimer(hwnd, PREVIEW_DEBOUNCE_TIMER_ID);
-            let state = &mut *state_ptr;
-            if state.download_events.is_some() {
-                return 0;
-            }
-
-            let url = get_text(state.url).trim().to_owned();
-            if !is_youtube_url(&url) {
-                return 0;
-            }
-
-            let request_id = state.preview_request_id;
-            let folder = state.download_folder.clone();
-            let (sender, receiver) = mpsc::channel();
-            state.preview_events = Some(receiver);
-            if SetTimer(hwnd, PREVIEW_POLL_TIMER_ID, 100, None) == 0 {
-                state.preview_events = None;
-                set_text(
-                    state.destination,
-                    &format!("{}\\YouTube video (title unavailable)", folder.display()),
-                );
-                return 0;
-            }
-
-            thread::spawn(move || {
-                let filename = ytdlp_available(None)
-                    .ok_or_else(|| {
-                        "yt-dlp is unavailable; the title will be shown when downloaded.".to_owned()
-                    })
-                    .and_then(|engine| youtube_filename_preview(&engine, &url));
-                let _ = sender.send(PreviewEvent {
-                    request_id,
-                    filename,
-                });
-            });
-            0
-        }
-
-        WM_TIMER if w_param == PREVIEW_POLL_TIMER_ID && !state_ptr.is_null() => {
-            let state = &mut *state_ptr;
-            let events = state
-                .preview_events
-                .as_ref()
-                .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
-                .unwrap_or_default();
-
-            for event in events {
-                if event.request_id != state.preview_request_id || state.download_events.is_some() {
-                    continue;
-                }
-                KillTimer(hwnd, PREVIEW_POLL_TIMER_ID);
-                state.preview_events = None;
-                match event.filename {
-                    Ok(filename) => {
-                        let path = state.download_folder.join(safe_file_component(&filename));
-                        set_text(state.destination, &path.to_string_lossy());
-                    }
-                    Err(error) => {
-                        set_text(
-                            state.destination,
-                            &format!(
-                                "{}\\YouTube video (title unavailable)",
-                                state.download_folder.display()
-                            ),
-                        );
-                        set_text(
-                            state.status,
-                            &format!("Filename preview unavailable: {error}"),
-                        );
-                    }
-                }
-            }
-            0
         }
 
         WM_TIMER if w_param == DOWNLOAD_TIMER_ID && !state_ptr.is_null() => {
@@ -1360,7 +1247,7 @@ fn choose_download_path(
     Err("Could not find an unused automatic filename in the download folder.".to_owned())
 }
 
-fn download_direct_media(
+fn download_direct_file(
     url: &str,
     requested_destination: &mut PathBuf,
     events: &Sender<DownloadEvent>,
@@ -1426,7 +1313,7 @@ fn download_direct_media(
                 || content_type.starts_with("application/x-mpegurl")
             {
                 return Err(
-                    "This link returned a webpage or playlist, not a media file. Use a direct media-file URL."
+                    "This link returned a webpage, JSON, or playlist instead of a file. Use a direct file URL."
                         .to_owned(),
                 );
             }
@@ -1457,15 +1344,11 @@ fn download_direct_media(
                 .create_new(true)
                 .open(&part_path)
                 .map_err(|error| {
-                    if error.kind()
-                        == std::io::ErrorKind::AlreadyExists
-                    {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
                         "A temporary download file already exists. Remove it or choose another name."
                             .to_owned()
                     } else {
-                        format!(
-                            "Could not create the temporary download file: {error}"
-                        )
+                        format!("Could not create the temporary download file: {error}")
                     }
                 })?;
 
@@ -1483,7 +1366,7 @@ fn download_direct_media(
                 ) == 0
                 {
                     return Err(
-                        "The media transfer stopped because the network read failed.".to_owned(),
+                        "The file transfer stopped because the network read failed.".to_owned(),
                     );
                 }
 
@@ -1525,7 +1408,7 @@ fn download_direct_media(
                 .map_err(|error| format!("Could not finish writing the file: {error}"))?;
 
             if received == 0 {
-                return Err("The server returned an empty media file.".to_owned());
+                return Err("The server returned an empty file.".to_owned());
             }
 
             drop(file);
@@ -1564,40 +1447,7 @@ fn download_direct_media(
     }
 }
 
-fn is_youtube_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-
-    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
-        .iter()
-        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-}
-
-fn ytdlp_output_template(requested_folder: &PathBuf) -> PathBuf {
-    let folder = if requested_folder.as_os_str().is_empty() {
-        download_folder()
-    } else {
-        requested_folder.clone()
-    };
-    folder.join("%(title)s.%(ext)s")
-}
-
-fn direct_media_preview_path(url: &str, folder: &PathBuf) -> PathBuf {
+fn direct_file_preview_path(url: &str, folder: &PathBuf) -> PathBuf {
     let candidate = url
         .split(['?', '#'])
         .next()
@@ -1614,502 +1464,6 @@ fn direct_media_preview_path(url: &str, folder: &PathBuf) -> PathBuf {
         None => format!("{stem}.bin"),
     };
     folder.join(filename)
-}
-
-fn youtube_filename_preview(engine: &PathBuf, url: &str) -> Result<String, String> {
-    let output = Command::new(engine)
-        .arg("--quiet")
-        .arg("--no-warnings")
-        .arg("--no-playlist")
-        .arg("--windows-filenames")
-        .arg("--get-filename")
-        .arg("-o")
-        .arg("%(title)s.%(ext)s")
-        .arg(url)
-        .output()
-        .map_err(|error| format!("Could not inspect the video link: {error}"))?;
-
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if error.is_empty() {
-            "yt-dlp could not determine the video filename yet.".to_owned()
-        } else {
-            error
-        });
-    }
-
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "yt-dlp did not return a video filename.".to_owned())
-}
-
-fn find_ytdlp(explicit: Option<&PathBuf>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return Some(path.clone());
-        }
-    }
-
-    if let Some(path) = std::env::var_os("YT_DLP_PATH") {
-        let path = PathBuf::from(path);
-
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-
-    if let Ok(executable) = std::env::current_exe() {
-        for ancestor in executable.ancestors() {
-            let candidate = ancestor.join("bin").join("yt-dlp.exe");
-
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-fn ytdlp_available(explicit: Option<&PathBuf>) -> Option<PathBuf> {
-    if let Some(path) = find_ytdlp(explicit) {
-        return Some(path);
-    }
-
-    let check = Command::new("yt-dlp.exe")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    if matches!(check, Ok(status) if status.success()) {
-        return Some(PathBuf::from("yt-dlp.exe"));
-    }
-
-    let check = Command::new("yt-dlp")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    if matches!(check, Ok(status) if status.success()) {
-        return Some(PathBuf::from("yt-dlp"));
-    }
-
-    None
-}
-
-fn add_format_selection(command: &mut Command, format: Option<&str>) {
-    if let Some(format) = format {
-        command.arg("-f").arg(format);
-    }
-}
-
-fn parse_ytdlp_progress(line: &str) -> Option<usize> {
-    let (_, progress) = line.split_once(YTDLP_PROGRESS_MARKER)?;
-    let percent_end = progress.find('%')?;
-    let value = progress[..percent_end].trim().parse::<f32>().ok()?;
-    if !value.is_finite() {
-        return None;
-    }
-    Some(value.clamp(0.0, 100.0).round() as usize)
-}
-
-fn record_ytdlp_output(
-    is_stderr: bool,
-    line: String,
-    stdout_lines: &mut Vec<String>,
-    stderr_lines: &mut Vec<String>,
-    events: &Sender<DownloadEvent>,
-) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    if is_stderr {
-        if stderr_lines.len() == 64 {
-            stderr_lines.remove(0);
-        }
-        stderr_lines.push(trimmed.to_owned());
-    } else {
-        stdout_lines.push(trimmed.to_owned());
-    }
-
-    if let Some(percent) = parse_ytdlp_progress(trimmed) {
-        let visible_percent = percent.min(99);
-        let _ = events.send(DownloadEvent::Progress {
-            percent: Some(visible_percent),
-            text: format!("Downloading YouTube video... {visible_percent}%"),
-        });
-    }
-}
-
-fn download_with_ytdlp(
-    url: &str,
-    destination: &PathBuf,
-    events: &Sender<DownloadEvent>,
-) -> Result<(u64, PathBuf), String> {
-    let Some(engine) = ytdlp_available(None) else {
-        return Err(
-            "yt-dlp is required for YouTube downloads. Install yt-dlp or set YT_DLP_PATH to its executable."
-                .to_owned(),
-        );
-    };
-
-    if !destination.is_dir() {
-        return Err(format!(
-            "The Downloads folder is unavailable: {}",
-            destination.display()
-        ));
-    }
-
-    let output_template = ytdlp_output_template(destination);
-    let _ = events.send(DownloadEvent::Progress {
-        percent: None,
-        text: "Running yt-dlp. This may take a few minutes...".to_owned(),
-    });
-
-    let mut command = Command::new(engine);
-    command
-        .arg("--no-playlist")
-        .arg("--no-overwrites")
-        .arg("--windows-filenames")
-        .arg("--newline")
-        .arg("--progress")
-        .arg("--progress-template")
-        .arg(format!(
-            "download:{YTDLP_PROGRESS_MARKER}%(progress._percent_str)s"
-        ))
-        .arg("--print")
-        .arg("after_move:filepath")
-        .arg("-o")
-        .arg(output_template)
-        .arg(url);
-
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
-
-    let (tx, rx) = mpsc::channel::<(bool, String)>();
-    let stdout_reader = child.stdout.take().map(|stdout| {
-        let tx_stdout = tx.clone();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut bytes = Vec::new();
-            loop {
-                bytes.clear();
-                let count = reader.read_until(b'\n', &mut bytes)?;
-                if count == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                if tx_stdout.send((false, line)).is_err() {
-                    break;
-                }
-            }
-            Ok::<(), std::io::Error>(())
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|stderr| {
-        let tx_stderr = tx.clone();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut bytes = Vec::new();
-            loop {
-                bytes.clear();
-                let count = reader.read_until(b'\n', &mut bytes)?;
-                if count == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                if tx_stderr.send((true, line)).is_err() {
-                    break;
-                }
-            }
-            Ok::<(), std::io::Error>(())
-        })
-    });
-    drop(tx);
-
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
-    let status_result = loop {
-        for (is_stderr, line) in rx.try_iter() {
-            record_ytdlp_output(
-                is_stderr,
-                line,
-                &mut stdout_lines,
-                &mut stderr_lines,
-                events,
-            );
-        }
-
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("Could not monitor yt-dlp: {error}"));
-            }
-        }
-    };
-
-    let mut reader_errors = Vec::new();
-    for reader in [stdout_reader, stderr_reader].into_iter().flatten() {
-        match reader.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => reader_errors.push(error.to_string()),
-            Err(_) => reader_errors.push("an output reader thread stopped unexpectedly".to_owned()),
-        }
-    }
-
-    for (is_stderr, line) in rx.try_iter() {
-        record_ytdlp_output(
-            is_stderr,
-            line,
-            &mut stdout_lines,
-            &mut stderr_lines,
-            events,
-        );
-    }
-
-    let status_result = status_result?;
-    if !status_result.success() {
-        let details = stderr_lines
-            .iter()
-            .rev()
-            .take(8)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let details: String = details
-            .chars()
-            .rev()
-            .take(900)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let code = status_result
-            .code()
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
-        return Err(if details.is_empty() {
-            format!("yt-dlp exited with status {code}.")
-        } else {
-            format!("yt-dlp exited with status {code}: {details}")
-        });
-    }
-
-    if !reader_errors.is_empty() {
-        return Err(format!(
-            "Could not capture all yt-dlp output: {}",
-            reader_errors.join("; ")
-        ));
-    }
-
-    let saved_path = stdout_lines
-        .iter()
-        .rev()
-        .map(|line| PathBuf::from(line))
-        .find(|path| path.is_file())
-        .ok_or_else(|| "yt-dlp completed but did not report a saved video file.".to_owned())?;
-    let size = fs::metadata(&saved_path)
-        .map_err(|error| format!("Could not read the downloaded video: {error}"))?
-        .len();
-
-    Ok((size, saved_path))
-}
-
-fn print_help() {
-    println!("LinkDrop media downloader {}", REFERENCE_CLI_VERSION);
-
-    println!("Usage:");
-
-    println!(
-        "  linkdrop.exe <URL> [--output <file/template>] [--format <format>] [--extract-audio] [--audio-format <format>] [--yt-dlp-path <file.exe>]"
-    );
-
-    println!("  Without --output, saves to Downloads\\\\%(title)s.%(ext)s");
-    println!("  linkdrop.exe --help");
-    println!("  linkdrop.exe --version");
-    println!("  linkdrop.exe --screenshot <file.png>");
-}
-
-fn run_cli(arguments: &[String]) -> i32 {
-    if arguments.is_empty() {
-        return -1;
-    }
-
-    if arguments
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
-        print_help();
-        return 0;
-    }
-
-    if arguments
-        .iter()
-        .any(|argument| argument == "--version" || argument == "-v")
-    {
-        println!("LinkDrop {}", REFERENCE_CLI_VERSION);
-        return 0;
-    }
-
-    let mut url = None;
-    let mut output = None;
-    let mut format = None;
-    let mut extract_audio = false;
-    let mut audio_format = None;
-    let mut explicit_engine = None;
-
-    let mut index = 0;
-
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "--output" | "-o" => {
-                index += 1;
-
-                if index >= arguments.len() {
-                    eprintln!("Missing value for --output.");
-                    return CLI_USAGE_ERROR;
-                }
-
-                output = Some(PathBuf::from(&arguments[index]));
-            }
-
-            "--format" | "-f" => {
-                index += 1;
-
-                if index >= arguments.len() {
-                    eprintln!("Missing value for --format.");
-                    return CLI_USAGE_ERROR;
-                }
-
-                format = Some(arguments[index].clone());
-            }
-
-            "--extract-audio" | "-x" => {
-                extract_audio = true;
-            }
-
-            "--audio-format" => {
-                index += 1;
-
-                if index >= arguments.len() {
-                    eprintln!("Missing value for --audio-format.");
-                    return CLI_USAGE_ERROR;
-                }
-
-                audio_format = Some(arguments[index].clone());
-            }
-
-            "--yt-dlp-path" => {
-                index += 1;
-
-                if index >= arguments.len() {
-                    eprintln!("Missing value for --yt-dlp-path.");
-                    return CLI_USAGE_ERROR;
-                }
-
-                explicit_engine = Some(PathBuf::from(&arguments[index]));
-            }
-
-            "--screenshot" => {
-                index += 1;
-
-                if index >= arguments.len() {
-                    eprintln!("Missing value for --screenshot.");
-                    return CLI_USAGE_ERROR;
-                }
-            }
-
-            argument if argument.starts_with('-') => {
-                eprintln!("Unknown option: {argument}");
-                print_help();
-                return CLI_USAGE_ERROR;
-            }
-
-            argument => {
-                if url.is_none() {
-                    url = Some(argument.to_owned());
-                }
-            }
-        }
-
-        index += 1;
-    }
-
-    let Some(url) = url else {
-        eprintln!("A URL is required.");
-        print_help();
-        return CLI_USAGE_ERROR;
-    };
-
-    let destination = output.unwrap_or_else(|| download_folder().join("%(title)s.%(ext)s"));
-
-    let Some(engine) = ytdlp_available(explicit_engine.as_ref()) else {
-        eprintln!("yt-dlp was not found. Set YT_DLP_PATH or use --yt-dlp-path.");
-
-        return CLI_MISSING_YTDLP;
-    };
-
-    if let Some(parent) = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        if let Err(error) = fs::create_dir_all(parent) {
-            eprintln!("Could not create output folder: {error}");
-            return 1;
-        }
-    }
-
-    let mut command = Command::new(engine);
-
-    command
-        .arg("--no-playlist")
-        .arg("--no-overwrites")
-        .arg("--windows-filenames");
-    add_format_selection(&mut command, format.as_deref());
-
-    if extract_audio {
-        command.arg("-x");
-
-        if let Some(audio_format) = audio_format {
-            command.arg("--audio-format").arg(audio_format);
-        }
-    }
-
-    command
-        .arg("-o")
-        .arg(destination)
-        .arg(url)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    match command.status() {
-        Ok(status) => status.code().unwrap_or(1),
-
-        Err(error) => {
-            eprintln!("Could not run yt-dlp: {error}");
-            1
-        }
-    }
 }
 
 fn screenshot_path_from_args() -> Option<PathBuf> {
@@ -2313,7 +1667,7 @@ fn run() -> Result<(), String> {
         let instance = GetModuleHandleW(ptr::null());
 
         let class_name = wide("LinkDropWindowClass");
-        let window_title = wide("LinkDrop | Media Downloader");
+        let window_title = wide("LinkDrop | Direct File Downloader");
 
         BACKGROUND_BRUSH = CreateSolidBrush(0x0017202A);
         EDIT_BRUSH = CreateSolidBrush(0x00232F3D);
@@ -2406,25 +1760,7 @@ mod naming_tests {
     use super::*;
 
     #[test]
-    fn uses_ytdlp_default_format_when_format_is_not_requested() {
-        let mut command = Command::new("yt-dlp");
-        add_format_selection(&mut command, None);
-        assert_eq!(command.get_args().count(), 0);
-    }
-
-    #[test]
-    fn forwards_an_explicit_format_selection() {
-        let mut command = Command::new("yt-dlp");
-        add_format_selection(&mut command, Some("bestvideo"));
-        let args = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(args, ["-f", "bestvideo"]);
-    }
-
-    #[test]
-    fn detects_common_media_extensions() {
+    fn detects_common_file_extensions() {
         assert_eq!(mime_extension("video/mp4; codecs=avc1"), Some("mp4"));
         assert_eq!(mime_extension("audio/mpeg"), Some("mp3"));
         assert_eq!(mime_extension("application/octet-stream"), None);
@@ -2442,36 +1778,9 @@ mod naming_tests {
     }
 
     #[test]
-    fn recognizes_youtube_video_hosts_without_matching_spoofed_domains() {
-        assert!(is_youtube_url("https://www.youtube.com/watch?v=abc"));
-        assert!(is_youtube_url("https://youtu.be/abc"));
-        assert!(is_youtube_url("https://music.youtube.com/watch?v=abc"));
-        assert!(!is_youtube_url(
-            "https://youtube.com.example.org/watch?v=abc"
-        ));
-        assert!(!is_youtube_url("file://youtube.com/video"));
-    }
-
-    #[test]
-    fn youtube_output_defaults_to_title_template_in_downloads() {
-        let output = ytdlp_output_template(&PathBuf::new());
-        assert!(output.ends_with("%(title)s.%(ext)s"));
-        assert!(output.to_string_lossy().contains("Downloads"));
-        assert_eq!(output.file_name().unwrap(), "%(title)s.%(ext)s");
-        assert_eq!(output.parent().unwrap().file_name().unwrap(), "Downloads");
-    }
-
-    #[test]
-    fn youtube_output_template_uses_the_selected_folder() {
+    fn direct_file_preview_uses_url_filename_and_custom_folder() {
         let folder = PathBuf::from("C:\\Users\\Test\\Videos");
-        let output = ytdlp_output_template(&folder);
-        assert_eq!(output, folder.join("%(title)s.%(ext)s"));
-    }
-
-    #[test]
-    fn direct_media_preview_uses_url_filename_and_custom_folder() {
-        let folder = PathBuf::from("C:\\Users\\Test\\Videos");
-        let preview = direct_media_preview_path(
+        let preview = direct_file_preview_path(
             "https://media.example.test/clips/Field%20trip.mp4?token=hidden",
             &folder,
         );
@@ -2479,36 +1788,10 @@ mod naming_tests {
     }
 
     #[test]
-    fn direct_media_preview_falls_back_to_bin_extension() {
+    fn direct_file_preview_falls_back_to_bin_extension() {
         let folder = PathBuf::from("C:\\Users\\Test\\Downloads");
-        let preview = direct_media_preview_path("https://example.test/download", &folder);
+        let preview = direct_file_preview_path("https://example.test/download", &folder);
         assert_eq!(preview, folder.join("download.bin"));
-    }
-
-    #[test]
-    fn parses_marked_ytdlp_progress_and_ignores_unknown_values() {
-        assert_eq!(parse_ytdlp_progress("LINKDROP_PROGRESS: 42.3%"), Some(42));
-        assert_eq!(parse_ytdlp_progress("LINKDROP_PROGRESS:100%"), Some(100));
-        assert_eq!(parse_ytdlp_progress("LINKDROP_PROGRESS:NA%"), None);
-        assert_eq!(parse_ytdlp_progress("[Merger] 73%"), None);
-    }
-
-    #[test]
-    fn progress_is_held_below_complete_until_success() {
-        let (sender, receiver) = mpsc::channel();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        record_ytdlp_output(
-            true,
-            "LINKDROP_PROGRESS:100%".to_owned(),
-            &mut stdout,
-            &mut stderr,
-            &sender,
-        );
-        match receiver.try_recv().expect("progress event was sent") {
-            DownloadEvent::Progress { percent, .. } => assert_eq!(percent, Some(99)),
-            DownloadEvent::Finished(_) => panic!("expected a progress event"),
-        }
     }
 
     #[test]
@@ -2526,30 +1809,6 @@ mod naming_tests {
 }
 
 fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-
-    if !arguments.is_empty() {
-        if arguments[0] == "--help"
-            || arguments[0] == "-h"
-            || arguments[0] == "--version"
-            || arguments[0] == "-v"
-            || arguments[0].starts_with("http://")
-            || arguments[0].starts_with("https://")
-            || arguments[0] == "--format"
-            || arguments[0] == "-f"
-            || arguments[0] == "--output"
-            || arguments[0] == "-o"
-            || arguments[0] == "--extract-audio"
-            || arguments[0] == "-x"
-            || arguments[0] == "--audio-format"
-            || arguments[0] == "--yt-dlp-path"
-        {
-            if arguments[0] != "--screenshot" {
-                std::process::exit(run_cli(&arguments));
-            }
-        }
-    }
-
     if let Err(error) = run() {
         let message = wide(&error);
         let caption = wide("LinkDrop");
