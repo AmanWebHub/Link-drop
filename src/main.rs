@@ -1,12 +1,14 @@
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::mem::{size_of, zeroed};
+use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 
 const DOWNLOAD_BUFFER_BYTES: usize = 64 * 1024;
 const WM_CREATE: u32 = 0x0001;
@@ -16,6 +18,7 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const DOWNLOAD_TIMER_ID: usize = 1;
+const SERVER_POLL_TIMER_ID: usize = 2;
 const URL_CONTROL_ID: usize = 101;
 const FOLDER_CONTROL_ID: usize = 102;
 const BROWSE_CONTROL_ID: usize = 103;
@@ -52,6 +55,15 @@ const HTTP_QUERY_STATUS_CODE: u32 = 19;
 const HTTP_QUERY_CONTENT_DISPOSITION: u32 = 47;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
 const ES_READONLY: u32 = 0x0800;
+
+// --- Local bridge server ---------------------------------------------------
+const BRIDGE_ADDR: &str = "127.0.0.1:47654";
+const BRIDGE_MAX_HEADER_BYTES: usize = 8 * 1024;
+const BRIDGE_MAX_BODY_BYTES: usize = 4 * 1024;
+const BRIDGE_MAX_URL_LEN: usize = 4096;
+const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_GUI_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[repr(C)]
 struct Guid {
@@ -105,10 +117,7 @@ struct WndClassExW {
 }
 
 #[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
+struct Point { x: i32, y: i32 }
 
 #[repr(C)]
 struct Msg {
@@ -126,10 +135,7 @@ struct CreateStructW {
     instance: HINSTANCE,
     menu: HMENU,
     parent: HWND,
-    cy: i32,
-    cx: i32,
-    y: i32,
-    x: i32,
+    cy: i32, cx: i32, y: i32, x: i32,
     style: i32,
     name: *const u16,
     class: *const u16,
@@ -149,12 +155,7 @@ struct BrowseInfoW {
 }
 
 #[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 
 #[repr(C)]
 struct PaintStruct {
@@ -190,133 +191,77 @@ struct BitmapInfo {
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
-
     fn CreateWindowExW(
-        ex_style: u32,
-        class: *const u16,
-        title: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        parent: HWND,
-        menu: HMENU,
-        instance: HINSTANCE,
-        param: *mut c_void,
+        ex_style: u32, class: *const u16, title: *const u16, style: u32,
+        x: i32, y: i32, width: i32, height: i32,
+        parent: HWND, menu: HMENU, instance: HINSTANCE, param: *mut c_void,
     ) -> HWND;
-
     fn DefWindowProcW(hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
-
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
     fn ShowWindow(hwnd: HWND, command: i32) -> BOOL;
     fn UpdateWindow(hwnd: HWND) -> BOOL;
-
     fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
-
     fn TranslateMessage(msg: *const Msg) -> BOOL;
     fn DispatchMessageW(msg: *const Msg) -> LRESULT;
     fn PostQuitMessage(code: i32);
     fn SetTimer(
-        hwnd: HWND,
-        event_id: usize,
-        elapse: u32,
+        hwnd: HWND, event_id: usize, elapse: u32,
         callback: Option<unsafe extern "system" fn(HWND, UINT, usize, u32)>,
     ) -> usize;
     fn KillTimer(hwnd: HWND, event_id: usize) -> BOOL;
     fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: BOOL) -> BOOL;
-
     fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
-
     fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
     fn GetWindowTextLengthW(hwnd: HWND) -> i32;
-
     fn GetWindowTextW(hwnd: HWND, text: *mut u16, max: i32) -> i32;
-
     fn SendMessageW(hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
-
     fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> HDC;
     fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> BOOL;
     fn GetClientRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
     fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
-
     fn CreateSolidBrush(color: u32) -> HBRUSH;
     fn DeleteObject(object: HGDIOBJ) -> BOOL;
     fn SetBkMode(dc: HDC, mode: i32) -> i32;
     fn SetBkColor(dc: HDC, color: u32) -> u32;
     fn SetTextColor(dc: HDC, color: u32) -> u32;
-
     fn FillRect(dc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
-
     fn CreateFontW(
-        height: i32,
-        width: i32,
-        escapement: i32,
-        orientation: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strike_out: u32,
-        charset: u32,
-        output_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch_and_family: u32,
-        face: *const u16,
+        height: i32, width: i32, escapement: i32, orientation: i32,
+        weight: i32, italic: u32, underline: u32, strike_out: u32,
+        charset: u32, output_precision: u32, clip_precision: u32,
+        quality: u32, pitch_and_family: u32, face: *const u16,
     ) -> HFONT;
-
     fn SelectObject(dc: HDC, object: HGDIOBJ) -> HGDIOBJ;
     fn CreateCompatibleDC(dc: HDC) -> HDC;
     fn DeleteDC(dc: HDC) -> BOOL;
-
     fn CreateDIBSection(
-        dc: HDC,
-        info: *const BitmapInfo,
-        usage: u32,
-        bits: *mut *mut c_void,
-        section: *mut c_void,
-        offset: u32,
+        dc: HDC, info: *const BitmapInfo, usage: u32,
+        bits: *mut *mut c_void, section: *mut c_void, offset: u32,
     ) -> HBITMAP;
-
     fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
-
     fn SetWindowPos(
-        hwnd: HWND,
-        insert_after: HWND,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        flags: u32,
+        hwnd: HWND, insert_after: HWND, x: i32, y: i32,
+        width: i32, height: i32, flags: u32,
     ) -> BOOL;
-
     fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
     fn Sleep(milliseconds: u32);
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, dc: HDC) -> i32;
-
     fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, kind: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
-extern "system" {
-    fn GdiFlush() -> BOOL;
-}
+extern "system" { fn GdiFlush() -> BOOL; }
 
 #[link(name = "comctl32")]
-extern "system" {
-    fn InitCommonControls();
-}
+extern "system" { fn InitCommonControls(); }
 
 #[link(name = "shell32")]
 extern "system" {
     fn SHGetKnownFolderPath(
-        folder_id: *const Guid,
-        flags: u32,
-        token: *mut c_void,
-        path: *mut *mut u16,
+        folder_id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16,
     ) -> i32;
 }
 
@@ -330,57 +275,40 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *mut c_void;
-    fn SHGetPathFromIDListEx(
-        item: *mut c_void,
-        path: *mut u16,
-        path_length: u32,
-        flags: u32,
-    ) -> BOOL;
+    fn SHGetPathFromIDListEx(item: *mut c_void, path: *mut u16, path_length: u32, flags: u32) -> BOOL;
 }
 
 #[link(name = "wininet")]
 extern "system" {
     fn InternetOpenW(
-        agent: *const u16,
-        access_type: u32,
-        proxy: *const u16,
-        bypass: *const u16,
-        flags: u32,
+        agent: *const u16, access_type: u32, proxy: *const u16,
+        bypass: *const u16, flags: u32,
     ) -> HINTERNET;
-
     fn InternetOpenUrlW(
-        session: HINTERNET,
-        url: *const u16,
-        headers: *const u16,
-        headers_length: u32,
-        flags: u32,
-        context: usize,
+        session: HINTERNET, url: *const u16, headers: *const u16,
+        headers_length: u32, flags: u32, context: usize,
     ) -> HINTERNET;
-
     fn InternetCloseHandle(handle: HINTERNET) -> BOOL;
-
     fn InternetReadFile(
-        handle: HINTERNET,
-        buffer: *mut c_void,
-        bytes_to_read: u32,
-        bytes_read: *mut u32,
+        handle: HINTERNET, buffer: *mut c_void,
+        bytes_to_read: u32, bytes_read: *mut u32,
     ) -> BOOL;
-
     fn HttpQueryInfoW(
-        request: HINTERNET,
-        info_level: u32,
-        buffer: *mut c_void,
-        buffer_length: *mut u32,
-        index: *mut u32,
+        request: HINTERNET, info_level: u32, buffer: *mut c_void,
+        buffer_length: *mut u32, index: *mut u32,
     ) -> BOOL;
 }
 
+// ----------------------------------------------------------------------------
+
 enum DownloadEvent {
-    Progress {
-        percent: Option<usize>,
-        text: String,
-    },
+    Progress { percent: Option<usize>, text: String },
     Finished(Result<(u64, PathBuf), String>),
+}
+
+struct ServerRequest {
+    url: String,
+    response: mpsc::Sender<Result<(), String>>,
 }
 
 struct WindowState {
@@ -395,6 +323,7 @@ struct WindowState {
     heading_font: HFONT,
     download_folder: PathBuf,
     download_events: Option<Receiver<DownloadEvent>>,
+    server_requests: Option<Receiver<ServerRequest>>,
 }
 
 impl WindowState {
@@ -411,6 +340,7 @@ impl WindowState {
             heading_font: ptr::null_mut(),
             download_folder: download_folder(),
             download_events: None,
+            server_requests: None,
         }
     }
 }
@@ -426,9 +356,7 @@ fn get_text(hwnd: HWND) -> String {
     unsafe {
         let length = GetWindowTextLengthW(hwnd).max(0) as usize;
         let mut buffer = vec![0u16; length + 1];
-
         let count = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
-
         String::from_utf16_lossy(&buffer[..count])
     }
 }
@@ -436,7 +364,6 @@ fn get_text(hwnd: HWND) -> String {
 unsafe fn set_text(hwnd: HWND, text: &str) {
     let value = wide(text);
     SetWindowTextW(hwnd, value.as_ptr());
-
     let mut rect: Rect = zeroed();
     if GetClientRect(hwnd, &mut rect) != 0 {
         InvalidateRect(hwnd, &rect, 1);
@@ -454,7 +381,6 @@ fn choose_download_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
             ));
         }
         let uninitialize = init_result >= 0;
-
         let title = wide("Choose where downloaded files should be saved");
         let mut display_name = [0u16; 260];
         let mut info = BrowseInfoW {
@@ -482,15 +408,10 @@ fn choose_download_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
                     .iter()
                     .position(|character| *character == 0)
                     .unwrap_or(path.len());
-                Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
-                    &path[..length],
-                ))))
+                Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(&path[..length]))))
             }
         };
-
-        if uninitialize {
-            CoUninitialize();
-        }
+        if uninitialize { CoUninitialize(); }
         result
     }
 }
@@ -499,18 +420,15 @@ unsafe fn refresh_filename_preview(state: &mut WindowState) {
     if state.folder.is_null() || state.url.is_null() || state.destination.is_null() {
         return;
     }
-
     let entered_folder = get_text(state.folder);
     let entered_folder = entered_folder.trim();
     if !entered_folder.is_empty() {
         state.download_folder = PathBuf::from(entered_folder);
     }
-
     if entered_folder.is_empty() {
         set_text(state.destination, "Enter or choose a download folder");
         return;
     }
-
     let url = get_text(state.url).trim().to_owned();
     let folder = state.download_folder.clone();
     if url.is_empty() {
@@ -522,34 +440,14 @@ unsafe fn refresh_filename_preview(state: &mut WindowState) {
 }
 
 unsafe fn create_control(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    ex_style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    id: usize,
-    instance: HINSTANCE,
+    parent: HWND, class: &str, text: &str, style: u32, ex_style: u32,
+    x: i32, y: i32, width: i32, height: i32, id: usize, instance: HINSTANCE,
 ) -> HWND {
     let class_name = wide(class);
     let text_value = wide(text);
-
     CreateWindowExW(
-        ex_style,
-        class_name.as_ptr(),
-        text_value.as_ptr(),
-        style,
-        x,
-        y,
-        width,
-        height,
-        parent,
-        id as HMENU,
-        instance,
-        ptr::null_mut(),
+        ex_style, class_name.as_ptr(), text_value.as_ptr(), style,
+        x, y, width, height, parent, id as HMENU, instance, ptr::null_mut(),
     )
 }
 
@@ -559,72 +457,27 @@ unsafe fn apply_font(hwnd: HWND, font: HFONT) {
 
 unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTANCE) {
     let normal_face = wide("Segoe UI");
-
     state.normal_font = CreateFontW(
-        -18,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        normal_face.as_ptr(),
+        -18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, normal_face.as_ptr(),
     );
-
     state.heading_font = CreateFontW(
-        -31,
-        0,
-        0,
-        0,
-        650,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        normal_face.as_ptr(),
+        -31, 0, 0, 0, 650, 0, 0, 0, 1, 0, 0, 5, 0, normal_face.as_ptr(),
     );
 
     let label_style = WS_CHILD | WS_VISIBLE;
     let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
 
     let label = |text: &str, x, y, width, height| unsafe {
-        create_control(
-            hwnd,
-            "STATIC",
-            text,
-            label_style,
-            0,
-            x,
-            y,
-            width,
-            height,
-            0,
-            instance,
-        )
+        create_control(hwnd, "STATIC", text, label_style, 0, x, y, width, height, 0, instance)
     };
 
     let badge = label("LINKDROP  /  DIRECT FILE DOWNLOAD", 58, 34, 400, 25);
     apply_font(badge, state.normal_font);
-
     let heading = label("Save a direct file link", 58, 74, 780, 48);
     apply_font(heading, state.heading_font);
-
     let intro = label(
         "Download a file from a direct HTTP or HTTPS URL to your computer.",
-        60,
-        127,
-        790,
-        26,
+        60, 127, 790, 26,
     );
     apply_font(intro, state.normal_font);
 
@@ -632,56 +485,26 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     apply_font(url_label, state.normal_font);
 
     state.url = create_control(
-        hwnd,
-        "EDIT",
-        "",
-        edit_style,
-        WS_EX_CLIENTEDGE,
-        60,
-        221,
-        820,
-        42,
-        URL_CONTROL_ID,
-        instance,
+        hwnd, "EDIT", "", edit_style, WS_EX_CLIENTEDGE,
+        60, 221, 820, 42, URL_CONTROL_ID, instance,
     );
-
     apply_font(state.url, state.normal_font);
-
     let url_hint = wide("https://example.com/file.zip");
     SendMessageW(state.url, 0x1501, 1, url_hint.as_ptr() as LPARAM);
 
     let path_label = label("DOWNLOAD FOLDER", 60, 290, 420, 24);
     apply_font(path_label, state.normal_font);
-
     let default_path = state.download_folder.to_string_lossy().into_owned();
-
     state.folder = create_control(
-        hwnd,
-        "EDIT",
-        &default_path,
-        edit_style,
-        WS_EX_CLIENTEDGE,
-        60,
-        319,
-        680,
-        42,
-        FOLDER_CONTROL_ID,
-        instance,
+        hwnd, "EDIT", &default_path, edit_style, WS_EX_CLIENTEDGE,
+        60, 319, 680, 42, FOLDER_CONTROL_ID, instance,
     );
     apply_font(state.folder, state.normal_font);
 
     state.browse = create_control(
-        hwnd,
-        "BUTTON",
-        "Browse...",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0,
-        755,
-        319,
-        125,
-        42,
-        BROWSE_CONTROL_ID,
-        instance,
+        hwnd, "BUTTON", "Browse...",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,
+        755, 319, 125, 42, BROWSE_CONTROL_ID, instance,
     );
     apply_font(state.browse, state.normal_font);
 
@@ -689,97 +512,126 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     apply_font(save_as_label, state.normal_font);
 
     state.destination = create_control(
-        hwnd,
-        "EDIT",
-        "Paste a link to preview its file name",
-        edit_style | ES_READONLY,
-        WS_EX_CLIENTEDGE,
-        60,
-        401,
-        820,
-        38,
-        0,
-        instance,
+        hwnd, "EDIT", "Paste a link to preview its file name",
+        edit_style | ES_READONLY, WS_EX_CLIENTEDGE, 60, 401, 820, 38, 0, instance,
     );
     apply_font(state.destination, state.normal_font);
 
     state.download = create_control(
-        hwnd,
-        "BUTTON",
-        "Download file",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0,
-        60,
-        465,
-        190,
-        48,
-        100,
-        instance,
+        hwnd, "BUTTON", "Download file",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,
+        60, 465, 190, 48, 100, instance,
     );
-
     apply_font(state.download, state.normal_font);
 
     state.progress = create_control(
-        hwnd,
-        "msctls_progress32",
-        "",
-        WS_CHILD | WS_VISIBLE,
-        0,
-        60,
-        523,
-        820,
-        18,
-        0,
-        instance,
+        hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE,
+        0, 60, 523, 820, 18, 0, instance,
     );
-
     SendMessageW(state.progress, PBM_SETRANGE32, 0, 100);
 
     state.status = create_control(
-        hwnd,
-        "STATIC",
-        "Ready. Paste a direct file URL to begin.",
-        WS_CHILD | WS_VISIBLE,
-        0,
-        60,
-        555,
-        820,
-        28,
-        0,
-        instance,
+        hwnd, "STATIC", "Ready. Paste a direct file URL to begin.",
+        WS_CHILD | WS_VISIBLE, 0, 60, 555, 820, 28, 0, instance,
     );
-
     apply_font(state.status, state.normal_font);
 
     let note = label(
         "Only direct HTTP/HTTPS file links are supported. Webpages, JSON responses, and playlists are rejected.",
-        60,
-        600,
-        820,
-        28,
+        60, 600, 820, 28,
     );
-
     apply_font(note, state.normal_font);
 
-    let footer_text = "LinkDrop  ·  Your download stays on your device.";
-
-    let footer = label(footer_text, 60, 636, 820, 24);
+    let footer = label("LinkDrop  ·  Your download stays on your device.", 60, 636, 820, 24);
     apply_font(footer, state.normal_font);
 }
 
+// ---- Download-start logic extracted so both the button and the bridge use it ----
+
+unsafe fn start_download(hwnd: HWND, state: &mut WindowState) -> Result<(), String> {
+    if state.download_events.is_some() {
+        return Err("DropLink is already downloading a file.".to_owned());
+    }
+    let url = get_text(state.url).trim().to_owned();
+    let folder_text = get_text(state.folder);
+    let folder_text = folder_text.trim();
+    if folder_text.is_empty() {
+        return Err("Choose or enter a download folder first.".to_owned());
+    }
+    let destination = PathBuf::from(folder_text);
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Enter a complete HTTP or HTTPS file URL.".to_owned());
+    }
+
+    EnableWindow(state.url, 0);
+    EnableWindow(state.folder, 0);
+    EnableWindow(state.browse, 0);
+    EnableWindow(state.destination, 0);
+    EnableWindow(state.download, 0);
+    SendMessageW(state.progress, PBM_SETPOS, 0, 0);
+    set_text(state.status, "Connecting to the file server...");
+
+    let (sender, receiver) = mpsc::channel();
+    state.download_events = Some(receiver);
+    if SetTimer(hwnd, DOWNLOAD_TIMER_ID, 100, None) == 0 {
+        state.download_events = None;
+        EnableWindow(state.url, 1);
+        EnableWindow(state.folder, 1);
+        EnableWindow(state.browse, 1);
+        EnableWindow(state.destination, 1);
+        EnableWindow(state.download, 1);
+        return Err("Could not start download progress updates.".to_owned());
+    }
+
+    thread::spawn(move || {
+        let result = fs::create_dir_all(&destination)
+            .map_err(|error| {
+                format!(
+                    "Could not create the download folder '{}': {error}",
+                    destination.display()
+                )
+            })
+            .and_then(|()| {
+                let mut requested_destination = destination;
+                download_direct_file(&url, &mut requested_destination, &sender)
+            });
+        let _ = sender.send(DownloadEvent::Finished(result));
+    });
+
+    Ok(())
+}
+
+unsafe fn handle_server_request(hwnd: HWND, state: &mut WindowState, request: ServerRequest) {
+    if state.download_events.is_some() {
+        let _ = request
+            .response
+            .send(Err("DropLink is already downloading a file.".to_owned()));
+        return;
+    }
+    if state.url.is_null() {
+        let _ = request
+            .response
+            .send(Err("DropLink window is not ready.".to_owned()));
+        return;
+    }
+    set_text(state.url, &request.url);
+    refresh_filename_preview(state);
+    match start_download(hwnd, state) {
+        Ok(()) => { let _ = request.response.send(Ok(())); }
+        Err(error) => { let _ = request.response.send(Err(error)); }
+    }
+}
+
+// ---- Window procedure ------------------------------------------------------
+
 unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    message: UINT,
-    w_param: WPARAM,
-    l_param: LPARAM,
+    hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM,
 ) -> LRESULT {
     if message == 0x0081 {
         let create = l_param as *const CreateStructW;
-
         if !create.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).create_params as isize);
         }
-
         return 1;
     }
 
@@ -788,12 +640,13 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_CREATE => {
             InitCommonControls();
-
             if !state_ptr.is_null() {
                 let instance = GetModuleHandleW(ptr::null());
                 create_controls(hwnd, &mut *state_ptr, instance);
+                if (*state_ptr).server_requests.is_some() {
+                    SetTimer(hwnd, SERVER_POLL_TIMER_ID, 100, None);
+                }
             }
-
             0
         }
 
@@ -802,44 +655,29 @@ unsafe extern "system" fn window_proc(
         WM_PAINT => {
             let mut paint: PaintStruct = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
-
             let mut rect: Rect = zeroed();
             GetClientRect(hwnd, &mut rect);
-
             FillRect(dc, &rect, BACKGROUND_BRUSH);
-
             let accent = CreateSolidBrush(0x00A7D6A4);
-
-            let stripe = Rect {
-                left: 60,
-                top: 169,
-                right: 880,
-                bottom: 171,
-            };
-
+            let stripe = Rect { left: 60, top: 169, right: 880, bottom: 171 };
             FillRect(dc, &stripe, accent);
             DeleteObject(accent);
-
             EndPaint(hwnd, &paint);
             0
         }
 
         WM_CTLCOLORSTATIC => {
             let dc = w_param as HDC;
-
             SetTextColor(dc, 0x00E8EEF4);
             SetBkColor(dc, 0x0017202A);
             SetBkMode(dc, 2);
-
             BACKGROUND_BRUSH as LRESULT
         }
 
         WM_CTLCOLOREDIT => {
             let dc = w_param as HDC;
-
             SetTextColor(dc, 0x00F3F6FA);
             SetBkColor(dc, 0x00232F3D);
-
             EDIT_BRUSH as LRESULT
         }
 
@@ -870,63 +708,26 @@ unsafe extern "system" fn window_proc(
 
             if control_id == 100 && !state_ptr.is_null() {
                 let state = &mut *state_ptr;
-                if state.download_events.is_some() {
-                    return 0;
+                if let Err(error) = start_download(hwnd, state) {
+                    set_text(state.status, &error);
                 }
-
-                let url = get_text(state.url).trim().to_owned();
-                let folder_text = get_text(state.folder);
-                let folder_text = folder_text.trim();
-                if folder_text.is_empty() {
-                    set_text(state.status, "Choose or enter a download folder first.");
-                    return 0;
-                }
-                let destination = PathBuf::from(folder_text);
-
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    set_text(state.status, "Enter a complete HTTP or HTTPS file URL.");
-                    return 0;
-                }
-                EnableWindow(state.url, 0);
-                EnableWindow(state.folder, 0);
-                EnableWindow(state.browse, 0);
-                EnableWindow(state.destination, 0);
-                EnableWindow(state.download, 0);
-                SendMessageW(state.progress, PBM_SETPOS, 0, 0);
-                set_text(state.status, "Connecting to the file server...");
-
-                let (sender, receiver) = mpsc::channel();
-                state.download_events = Some(receiver);
-                if SetTimer(hwnd, DOWNLOAD_TIMER_ID, 100, None) == 0 {
-                    state.download_events = None;
-                    EnableWindow(state.url, 1);
-                    EnableWindow(state.folder, 1);
-                    EnableWindow(state.browse, 1);
-                    EnableWindow(state.destination, 1);
-                    EnableWindow(state.download, 1);
-                    set_text(state.status, "Could not start download progress updates.");
-                    return 0;
-                }
-
-                thread::spawn(move || {
-                    let result = fs::create_dir_all(&destination)
-                        .map_err(|error| {
-                            format!(
-                                "Could not create the download folder '{}': {error}",
-                                destination.display()
-                            )
-                        })
-                        .and_then(|()| {
-                            let mut requested_destination = destination;
-                            download_direct_file(&url, &mut requested_destination, &sender)
-                        });
-                    let _ = sender.send(DownloadEvent::Finished(result));
-                });
-
-                0
-            } else {
-                DefWindowProcW(hwnd, message, w_param, l_param)
+                return 0;
             }
+
+            DefWindowProcW(hwnd, message, w_param, l_param)
+        }
+
+        WM_TIMER if w_param == SERVER_POLL_TIMER_ID && !state_ptr.is_null() => {
+            let state = &mut *state_ptr;
+            let requests: Vec<ServerRequest> = state
+                .server_requests
+                .as_ref()
+                .map(|rx| rx.try_iter().collect())
+                .unwrap_or_default();
+            for request in requests {
+                handle_server_request(hwnd, state, request);
+            }
+            0
         }
 
         WM_TIMER if w_param == DOWNLOAD_TIMER_ID && !state_ptr.is_null() => {
@@ -953,7 +754,6 @@ unsafe extern "system" fn window_proc(
                         EnableWindow(state.browse, 1);
                         EnableWindow(state.destination, 1);
                         EnableWindow(state.download, 1);
-
                         match result {
                             Ok((bytes, saved_path)) => {
                                 SendMessageW(state.progress, PBM_SETPOS, 100, 0);
@@ -979,12 +779,10 @@ unsafe extern "system" fn window_proc(
                 if !(*state_ptr).normal_font.is_null() {
                     DeleteObject((*state_ptr).normal_font);
                 }
-
                 if !(*state_ptr).heading_font.is_null() {
                     DeleteObject((*state_ptr).heading_font);
                 }
             }
-
             PostQuitMessage(0);
             0
         }
@@ -993,8 +791,9 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-struct InternetHandle(HINTERNET);
+// ---- Existing direct-download engine (unchanged) ---------------------------
 
+struct InternetHandle(HINTERNET);
 impl Drop for InternetHandle {
     fn drop(&mut self) {
         unsafe {
@@ -1008,74 +807,41 @@ impl Drop for InternetHandle {
 unsafe fn query_number(request: HINTERNET, header: u32) -> Option<u32> {
     let mut value = 0u32;
     let mut length = size_of::<u32>() as u32;
-
     if HttpQueryInfoW(
-        request,
-        header | HTTP_QUERY_FLAG_NUMBER,
-        &mut value as *mut u32 as *mut c_void,
-        &mut length,
-        ptr::null_mut(),
+        request, header | HTTP_QUERY_FLAG_NUMBER,
+        &mut value as *mut u32 as *mut c_void, &mut length, ptr::null_mut(),
     ) != 0
-    {
-        Some(value)
-    } else {
-        None
-    }
+    { Some(value) } else { None }
 }
 
 unsafe fn query_header(request: HINTERNET, header: u32) -> Option<String> {
     let mut buffer = [0u16; 1024];
     let mut length = (buffer.len() * size_of::<u16>()) as u32;
-
     if HttpQueryInfoW(
-        request,
-        header,
-        buffer.as_mut_ptr() as *mut c_void,
-        &mut length,
-        ptr::null_mut(),
+        request, header, buffer.as_mut_ptr() as *mut c_void,
+        &mut length, ptr::null_mut(),
     ) != 0
     {
         let count = (length as usize / size_of::<u16>()).min(buffer.len());
-        Some(
-            String::from_utf16_lossy(&buffer[..count])
-                .trim_matches('\0')
-                .to_owned(),
-        )
-    } else {
-        None
-    }
+        Some(String::from_utf16_lossy(&buffer[..count]).trim_matches('\0').to_owned())
+    } else { None }
 }
 
 fn download_folder() -> PathBuf {
     unsafe {
         let mut known_folder_path = ptr::null_mut();
-        let result = SHGetKnownFolderPath(
-            &FOLDERID_DOWNLOADS,
-            0,
-            ptr::null_mut(),
-            &mut known_folder_path,
-        );
-
+        let result = SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, ptr::null_mut(), &mut known_folder_path);
         if result >= 0 && !known_folder_path.is_null() {
             let mut length = 0;
-            while *known_folder_path.add(length) != 0 {
-                length += 1;
-            }
-            let path = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
-                known_folder_path,
-                length,
-            )));
+            while *known_folder_path.add(length) != 0 { length += 1; }
+            let path = PathBuf::from(std::ffi::OsString::from_wide(
+                std::slice::from_raw_parts(known_folder_path, length),
+            ));
             CoTaskMemFree(known_folder_path as *mut c_void);
-            if !path.as_os_str().is_empty() {
-                return path;
-            }
+            if !path.as_os_str().is_empty() { return path; }
         }
-
-        if !known_folder_path.is_null() {
-            CoTaskMemFree(known_folder_path as *mut c_void);
-        }
+        if !known_folder_path.is_null() { CoTaskMemFree(known_folder_path as *mut c_void); }
     }
-
     let root = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -1146,45 +912,24 @@ fn response_filename(content_disposition: &str) -> Option<String> {
         let (key, value) = parameter.split_once('=')?;
         if key.trim().eq_ignore_ascii_case("filename") {
             Some(value.trim().trim_matches('"').to_owned())
-        } else {
-            None
-        }
+        } else { None }
     })
 }
 
 fn safe_file_component(value: &str) -> String {
-    let name = value
-        .rsplit(|character| character == '/' || character == char::from(92))
-        .next()
-        .unwrap_or(value);
+    let name = value.rsplit(|c| c == '/' || c == char::from(92)).next().unwrap_or(value);
     let cleaned: String = name
         .chars()
-        .filter(|character| {
-            !character.is_control()
-                && !matches!(
-                    *character as u32,
-                    0x3C | 0x3E | 0x3A | 0x22 | 0x2F | 0x5C | 0x7C | 0x3F | 0x2A
-                )
-        })
+        .filter(|c| !c.is_control()
+            && !matches!(*c as u32, 0x3C | 0x3E | 0x3A | 0x22 | 0x2F | 0x5C | 0x7C | 0x3F | 0x2A))
         .collect();
-    let cleaned = cleaned
-        .trim()
-        .trim_end_matches(|character| character == '.' || character == ' ');
-    if cleaned.is_empty() {
-        return "download".to_owned();
-    }
+    let cleaned = cleaned.trim().trim_end_matches(|c| c == '.' || c == ' ');
+    if cleaned.is_empty() { return "download".to_owned(); }
     let device_name = cleaned.split('.').next().unwrap_or(cleaned);
-    if [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ]
-    .iter()
-    .any(|reserved| device_name.eq_ignore_ascii_case(reserved))
-    {
-        format!("_{cleaned}")
-    } else {
-        cleaned.to_owned()
-    }
+    if ["CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9",
+        "LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"]
+        .iter().any(|r| device_name.eq_ignore_ascii_case(r))
+    { format!("_{cleaned}") } else { cleaned.to_owned() }
 }
 
 fn file_stem_and_extension(filename: &str) -> (String, Option<String>) {
@@ -1193,56 +938,33 @@ fn file_stem_and_extension(filename: &str) -> (String, Option<String>) {
             if !stem.is_empty()
                 && (1..=8).contains(&extension.len())
                 && extension.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            (stem.to_owned(), Some(extension.to_ascii_lowercase()))
-        }
+        { (stem.to_owned(), Some(extension.to_ascii_lowercase())) }
         _ => (filename.to_owned(), None),
     }
 }
 
 fn choose_download_path(
-    url: &str,
-    requested: &PathBuf,
-    content_type: &str,
-    content_disposition: &str,
+    url: &str, requested: &PathBuf, content_type: &str, content_disposition: &str,
 ) -> Result<PathBuf, String> {
-    let folder = if requested.as_os_str().is_empty() {
-        download_folder()
-    } else {
-        requested.clone()
-    };
+    let folder = if requested.as_os_str().is_empty() { download_folder() } else { requested.clone() };
     let from_header = response_filename(content_disposition);
-    let from_url = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .rsplit('/')
-        .next()
-        .filter(|part| !part.is_empty())
-        .map(decode_percent_encoding);
+    let from_url = url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next()
+        .filter(|p| !p.is_empty()).map(decode_percent_encoding);
     let url_candidate = from_url.unwrap_or_else(|| "download".to_owned());
     let (_, url_extension) = file_stem_and_extension(&safe_file_component(&url_candidate));
     let candidate = safe_file_component(&from_header.unwrap_or(url_candidate));
     let (stem, candidate_extension) = file_stem_and_extension(&candidate);
-    let extension = mime_extension(content_type)
-        .map(str::to_owned)
-        .or(candidate_extension)
-        .or(url_extension)
+    let extension = mime_extension(content_type).map(str::to_owned)
+        .or(candidate_extension).or(url_extension)
         .unwrap_or_else(|| "bin".to_owned());
     let stem = safe_file_component(&stem);
-
     for suffix in 1u32..=10_000 {
-        let filename = if suffix == 1 {
-            format!("{stem}.{extension}")
-        } else {
-            format!("{stem} ({suffix}).{extension}")
-        };
+        let filename = if suffix == 1 { format!("{stem}.{extension}") }
+                       else { format!("{stem} ({suffix}).{extension}") };
         let path = folder.join(filename);
         let mut part = path.as_os_str().to_os_string();
         part.push(".part");
-        if !path.exists() && !PathBuf::from(part).exists() {
-            return Ok(path);
-        }
+        if !path.exists() && !PathBuf::from(part).exists() { return Ok(path); }
     }
     Err("Could not find an unused automatic filename in the download folder.".to_owned())
 }
@@ -1258,55 +980,34 @@ fn download_direct_file(
     {
         return Err("The destination already exists; choose a different file name.".to_owned());
     }
-
     let mut temporary_path = None;
-
     let url_wide = wide(url);
     let agent = wide("LinkDrop/0.1");
 
     let request_result = (|| -> Result<(u64, PathBuf), String> {
         unsafe {
-            let session = InternetOpenW(
-                agent.as_ptr(),
-                INTERNET_OPEN_TYPE_PRECONFIG,
-                ptr::null(),
-                ptr::null(),
-                0,
-            );
-
+            let session = InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_PRECONFIG,
+                ptr::null(), ptr::null(), 0);
             if session.is_null() {
                 return Err("Could not start the Windows network service.".to_owned());
             }
-
             let session = InternetHandle(session);
-
             let request = InternetOpenUrlW(
-                session.0,
-                url_wide.as_ptr(),
-                ptr::null(),
-                0,
-                INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI,
-                0,
+                session.0, url_wide.as_ptr(), ptr::null(), 0,
+                INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0,
             );
-
             if request.is_null() {
                 return Err("Could not open this URL. Check the link and try again.".to_owned());
             }
-
             let request = InternetHandle(request);
-
             let status_code = query_number(request.0, HTTP_QUERY_STATUS_CODE).unwrap_or(0);
-
             if status_code != 200 && status_code != 206 {
                 return Err(format!("The server returned HTTP status {status_code}."));
             }
-
             let content_type = query_header(request.0, HTTP_QUERY_CONTENT_TYPE)
-                .unwrap_or_default()
-                .to_lowercase();
-            let content_disposition =
-                query_header(request.0, HTTP_QUERY_CONTENT_DISPOSITION).unwrap_or_default();
-
+                .unwrap_or_default().to_lowercase();
+            let content_disposition = query_header(request.0, HTTP_QUERY_CONTENT_DISPOSITION)
+                .unwrap_or_default();
             if content_type.starts_with("text/html")
                 || content_type.starts_with("application/json")
                 || content_type.starts_with("application/vnd.apple.mpegurl")
@@ -1317,15 +1018,10 @@ fn download_direct_file(
                         .to_owned(),
                 );
             }
-
             let selected_destination = choose_download_path(
-                url,
-                requested_destination,
-                &content_type,
-                &content_disposition,
+                url, requested_destination, &content_type, &content_disposition,
             )?;
-            let parent = selected_destination
-                .parent()
+            let parent = selected_destination.parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .ok_or_else(|| "Could not determine the download folder.".to_owned())?;
             fs::create_dir_all(parent)
@@ -1335,14 +1031,9 @@ fn download_direct_file(
             part_name.push(".part");
             let part_path = PathBuf::from(part_name);
             temporary_path = Some(part_path.clone());
-
             let total = query_number(request.0, HTTP_QUERY_CONTENT_LENGTH).map(u64::from);
 
-            // Exclusively create the temporary file so an existing download is preserved.
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part_path)
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&part_path)
                 .map_err(|error| {
                     if error.kind() == std::io::ErrorKind::AlreadyExists {
                         "A temporary download file already exists. Remove it or choose another name."
@@ -1354,65 +1045,30 @@ fn download_direct_file(
 
             let mut buffer = [0u8; DOWNLOAD_BUFFER_BYTES];
             let mut received = 0u64;
-
             loop {
                 let mut count = 0u32;
-
-                if InternetReadFile(
-                    request.0,
-                    buffer.as_mut_ptr() as *mut c_void,
-                    buffer.len() as u32,
-                    &mut count,
-                ) == 0
+                if InternetReadFile(request.0, buffer.as_mut_ptr() as *mut c_void,
+                    buffer.len() as u32, &mut count) == 0
                 {
-                    return Err(
-                        "The file transfer stopped because the network read failed.".to_owned(),
-                    );
+                    return Err("The file transfer stopped because the network read failed.".to_owned());
                 }
-
-                if count == 0 {
-                    break;
-                }
-
+                if count == 0 { break; }
                 file.write_all(&buffer[..count as usize])
                     .map_err(|error| format!("Could not write the downloaded file: {error}"))?;
-
                 received += u64::from(count);
-
-                let (percent, message) = if let Some(total) = total.filter(|size| *size > 0) {
+                let (percent, message) = if let Some(total) = total.filter(|s| *s > 0) {
                     let percent = (received.saturating_mul(100) / total).min(100) as usize;
-                    (
-                        Some(percent),
-                        format!(
-                            "Downloading... {percent}% ({:.1} / {:.1} MB)",
-                            received as f64 / 1_048_576.0,
-                            total as f64 / 1_048_576.0
-                        ),
-                    )
+                    (Some(percent), format!(
+                        "Downloading... {percent}% ({:.1} / {:.1} MB)",
+                        received as f64 / 1_048_576.0, total as f64 / 1_048_576.0))
                 } else {
-                    (
-                        None,
-                        format!(
-                            "Downloading... {:.1} MB received",
-                            received as f64 / 1_048_576.0
-                        ),
-                    )
+                    (None, format!("Downloading... {:.1} MB received", received as f64 / 1_048_576.0))
                 };
-                let _ = events.send(DownloadEvent::Progress {
-                    percent,
-                    text: message,
-                });
+                let _ = events.send(DownloadEvent::Progress { percent, text: message });
             }
-
-            file.flush()
-                .map_err(|error| format!("Could not finish writing the file: {error}"))?;
-
-            if received == 0 {
-                return Err("The server returned an empty file.".to_owned());
-            }
-
+            file.flush().map_err(|error| format!("Could not finish writing the file: {error}"))?;
+            if received == 0 { return Err("The server returned an empty file.".to_owned()); }
             drop(file);
-
             Ok((received, selected_destination))
         }
     })();
@@ -1424,217 +1080,413 @@ fn download_direct_file(
             };
             if saved_path.exists() {
                 let _ = fs::remove_file(&part_path);
-                return Err(
-                    "The destination file appeared during the download. Choose another name."
-                        .to_owned(),
-                );
+                return Err("The destination file appeared during the download. Choose another name.".to_owned());
             }
-
             if let Err(error) = fs::rename(&part_path, &saved_path) {
                 let _ = fs::remove_file(&part_path);
                 return Err(format!("Could not finish the download: {error}"));
             }
-
             *requested_destination = saved_path.clone();
             Ok((bytes, saved_path))
         }
         Err(error) => {
-            if let Some(part_path) = temporary_path {
-                let _ = fs::remove_file(part_path);
-            }
+            if let Some(part_path) = temporary_path { let _ = fs::remove_file(part_path); }
             Err(error)
         }
     }
 }
 
 fn direct_file_preview_path(url: &str, folder: &PathBuf) -> PathBuf {
-    let candidate = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .rsplit('/')
-        .next()
-        .filter(|part| !part.is_empty())
-        .map(decode_percent_encoding)
+    let candidate = url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next()
+        .filter(|p| !p.is_empty()).map(decode_percent_encoding)
         .unwrap_or_else(|| "download".to_owned());
     let candidate = safe_file_component(&candidate);
     let (stem, extension) = file_stem_and_extension(&candidate);
     let filename = match extension {
-        Some(extension) => format!("{stem}.{extension}"),
+        Some(ext) => format!("{stem}.{ext}"),
         None => format!("{stem}.bin"),
     };
     folder.join(filename)
 }
 
-fn screenshot_path_from_args() -> Option<PathBuf> {
-    let mut arguments = std::env::args().skip(1);
+// ---- Local HTTP bridge server ---------------------------------------------
 
-    while let Some(argument) = arguments.next() {
-        if argument == "--screenshot" {
-            return arguments.next().map(PathBuf::from);
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn is_valid_bridge_host(host: &str) -> bool {
+    let host = host.trim();
+    host.eq_ignore_ascii_case("127.0.0.1:47654")
+        || host.eq_ignore_ascii_case("localhost:47654")
+}
+
+fn is_extension_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    o.starts_with("chrome-extension://") || o.starts_with("extension://")
+}
+
+fn is_valid_download_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > BRIDGE_MAX_URL_LEN { return false; }
+    if !(url.starts_with("http://") || url.starts_with("https://")) { return false; }
+    if url.chars().any(|c| c.is_control() || c == ' ') { return false; }
+    true
+}
+
+fn parse_json_url(body: &str) -> Result<String, ()> {
+    let body = body.trim();
+    if !body.starts_with('{') || !body.ends_with('}') { return Err(()); }
+    let inner = &body[1..body.len() - 1];
+    let key = "\"url\"";
+    let pos = inner.find(key).ok_or(())?;
+    let rest = &inner[pos + key.len()..];
+    let rest = rest.trim_start().strip_prefix(':').ok_or(())?;
+    let rest = rest.trim_start().strip_prefix('"').ok_or(())?;
+    let mut value = String::new();
+    let mut escaped = false;
+    for c in rest.chars() {
+        if escaped {
+            match c {
+                '"' => value.push('"'),
+                '\\' => value.push('\\'),
+                '/' => value.push('/'),
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+                _ => return Err(()),
+            }
+            escaped = false;
+        } else if c == '\\' { escaped = true; }
+        else if c == '"' { return Ok(value); }
+        else { value.push(c); }
+    }
+    Err(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_cors_response(
+    stream: &mut TcpStream, status: u16, status_text: &str, body: &str, origin: &str,
+) -> std::io::Result<()> {
+    let allow_origin = if origin.is_empty() { "*" } else { origin };
+    let response = format!(
+        "HTTP/1.1 {status} {status_text}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: {allow_origin}\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Max-Age: 600\r\n\
+         Vary: Origin\r\n\
+         Connection: close\r\n\
+         \r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_bridge_connection(mut stream: TcpStream, sender: Sender<ServerRequest>) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(BRIDGE_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(BRIDGE_WRITE_TIMEOUT));
+
+    let mut buffer: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    let header_end = loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(_) => return Ok(()),
+        };
+        buffer.extend_from_slice(&chunk[..n]);
+        if buffer.len() > BRIDGE_MAX_HEADER_BYTES {
+            let _ = write_cors_response(&mut stream, 413, "Payload Too Large",
+                r#"{"ok":false,"error":"Request headers too large"}"#, "");
+            return Ok(());
+        }
+        if let Some(pos) = find_header_end(&buffer) { break pos; }
+    };
+
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let body_start = header_end + 4;
+
+    let mut method = String::new();
+    let mut path = String::new();
+    let mut host = String::new();
+    let mut origin = String::new();
+    let mut content_length: Option<usize> = None;
+
+    for (i, line) in header_text.split("\r\n").enumerate() {
+        if i == 0 {
+            let mut parts = line.split_whitespace();
+            method = parts.next().unwrap_or("").to_owned();
+            path = parts.next().unwrap_or("").to_owned();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("host") { host = val.to_owned(); }
+            else if key.eq_ignore_ascii_case("origin") { origin = val.to_owned(); }
+            else if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = val.parse::<usize>() { content_length = Some(n); }
+            }
         }
     }
 
+    // Security: Host header
+    if !is_valid_bridge_host(&host) {
+        let _ = write_cors_response(&mut stream, 403, "Forbidden",
+            r#"{"ok":false,"error":"Invalid Host header"}"#, &origin);
+        return Ok(());
+    }
+    // Security: Origin (empty = non-browser local request; allowed)
+    if !origin.is_empty() && !is_extension_origin(&origin) {
+        let _ = write_cors_response(&mut stream, 403, "Forbidden",
+            r#"{"ok":false,"error":"Unauthorized origin"}"#, "");
+        return Ok(());
+    }
+
+    // CORS preflight
+    if method == "OPTIONS" {
+        let _ = write_cors_response(&mut stream, 204, "No Content", "", &origin);
+        return Ok(());
+    }
+
+    let path_only = path.split('?').next().unwrap_or(&path);
+
+    if method == "GET" && path_only == "/ping" {
+        let _ = write_cors_response(&mut stream, 200, "OK",
+            r#"{"ok":true,"app":"DropLink"}"#, &origin);
+        return Ok(());
+    }
+
+    if method == "POST" && path_only == "/download" {
+        let Some(content_length) = content_length else {
+            let _ = write_cors_response(&mut stream, 411, "Length Required",
+                r#"{"ok":false,"error":"Content-Length required"}"#, &origin);
+            return Ok(());
+        };
+        if content_length > BRIDGE_MAX_BODY_BYTES {
+            let _ = write_cors_response(&mut stream, 413, "Payload Too Large",
+                r#"{"ok":false,"error":"Request body too large"}"#, &origin);
+            return Ok(());
+        }
+
+        while buffer.len() < body_start + content_length {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            buffer.extend_from_slice(&chunk[..n]);
+            if buffer.len() > body_start + BRIDGE_MAX_BODY_BYTES {
+                let _ = write_cors_response(&mut stream, 413, "Payload Too Large",
+                    r#"{"ok":false,"error":"Request body too large"}"#, &origin);
+                return Ok(());
+            }
+        }
+        if buffer.len() < body_start + content_length {
+            let _ = write_cors_response(&mut stream, 400, "Bad Request",
+                r#"{"ok":false,"error":"Incomplete request body"}"#, &origin);
+            return Ok(());
+        }
+
+        let body_bytes = &buffer[body_start..body_start + content_length];
+        let body_str = match std::str::from_utf8(body_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = write_cors_response(&mut stream, 400, "Bad Request",
+                    r#"{"ok":false,"error":"Invalid UTF-8 body"}"#, &origin);
+                return Ok(());
+            }
+        };
+
+        let url = match parse_json_url(body_str) {
+            Ok(u) => u,
+            Err(_) => {
+                let _ = write_cors_response(&mut stream, 400, "Bad Request",
+                    r#"{"ok":false,"error":"Invalid JSON body"}"#, &origin);
+                return Ok(());
+            }
+        };
+
+        if !is_valid_download_url(&url) {
+            let _ = write_cors_response(&mut stream, 400, "Bad Request",
+                r#"{"ok":false,"error":"Invalid or unsupported URL"}"#, &origin);
+            return Ok(());
+        }
+
+        let (response_tx, response_rx) = mpsc::channel();
+        if sender.send(ServerRequest { url, response: response_tx }).is_err() {
+            let _ = write_cors_response(&mut stream, 503, "Service Unavailable",
+                r#"{"ok":false,"error":"Desktop app is not ready"}"#, &origin);
+            return Ok(());
+        }
+
+        match response_rx.recv_timeout(BRIDGE_GUI_TIMEOUT) {
+            Ok(Ok(())) => {
+                let _ = write_cors_response(&mut stream, 202, "Accepted",
+                    r#"{"ok":true}"#, &origin);
+            }
+            Ok(Err(reason)) => {
+                let body = format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&reason));
+                let _ = write_cors_response(&mut stream, 409, "Conflict", &body, &origin);
+            }
+            Err(_) => {
+                let _ = write_cors_response(&mut stream, 504, "Gateway Timeout",
+                    r#"{"ok":false,"error":"Desktop did not respond"}"#, &origin);
+            }
+        }
+        return Ok(());
+    }
+
+    let _ = write_cors_response(&mut stream, 404, "Not Found",
+        r#"{"ok":false,"error":"Not found"}"#, &origin);
+    Ok(())
+}
+
+fn start_bridge_server(sender: Sender<ServerRequest>) -> Result<(), String> {
+    let listener = TcpListener::bind(BRIDGE_ADDR)
+        .map_err(|e| format!("Could not start the DropLink bridge on {BRIDGE_ADDR}: {e}"))?;
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(stream) = stream {
+                let sender = sender.clone();
+                thread::spawn(move || {
+                    let _ = handle_bridge_connection(stream, sender);
+                });
+            }
+        }
+    });
+    Ok(())
+}
+
+// ---- Screenshot helper (unchanged) ----------------------------------------
+
+fn screenshot_path_from_args() -> Option<PathBuf> {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--screenshot" { return arguments.next().map(PathBuf::from); }
+    }
     None
 }
 
 fn save_window_png(hwnd: HWND, path: &PathBuf) -> Result<(), String> {
     unsafe {
         let mut rect: Rect = zeroed();
-
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return Err("Could not read the app window bounds.".to_owned());
         }
-
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-
         if width <= 0 || height <= 0 {
             return Err("The app window has no drawable area.".to_owned());
         }
-
         let screen_dc = GetDC(ptr::null_mut());
-
-        if screen_dc.is_null() {
-            return Err("Could not access the display.".to_owned());
-        }
-
+        if screen_dc.is_null() { return Err("Could not access the display.".to_owned()); }
         let memory_dc = CreateCompatibleDC(screen_dc);
-
         if memory_dc.is_null() {
             ReleaseDC(ptr::null_mut(), screen_dc);
-
             return Err("Could not prepare the screenshot surface.".to_owned());
         }
-
         let mut info: BitmapInfo = zeroed();
-
         info.header = BitmapInfoHeader {
             size: size_of::<BitmapInfoHeader>() as u32,
-            width,
-            height: -height,
-            planes: 1,
-            bit_count: 32,
-            compression: 0,
-            image_size: (width as u32)
-                .saturating_mul(height as u32)
-                .saturating_mul(4),
-            x_pixels_per_meter: 0,
-            y_pixels_per_meter: 0,
-            colors_used: 0,
-            colors_important: 0,
+            width, height: -height, planes: 1, bit_count: 32, compression: 0,
+            image_size: (width as u32).saturating_mul(height as u32).saturating_mul(4),
+            x_pixels_per_meter: 0, y_pixels_per_meter: 0,
+            colors_used: 0, colors_important: 0,
         };
-
         let mut bits: *mut c_void = ptr::null_mut();
-
         let bitmap = CreateDIBSection(screen_dc, &info, 0, &mut bits, ptr::null_mut(), 0);
-
         if bitmap.is_null() || bits.is_null() {
             DeleteDC(memory_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
-
             return Err("Could not allocate screenshot pixels.".to_owned());
         }
-
         let old_bitmap = SelectObject(memory_dc, bitmap);
-
         let printed = PrintWindow(hwnd, memory_dc, 2);
-
         GdiFlush();
-
         SelectObject(memory_dc, old_bitmap);
         DeleteDC(memory_dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
-
         if printed == 0 {
             DeleteObject(bitmap);
-
             return Err("Windows could not render the app window into the screenshot.".to_owned());
         }
-
-        let pixel_bytes =
-            std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4);
-
+        let pixel_bytes = std::slice::from_raw_parts(
+            bits as *const u8, width as usize * height as usize * 4,
+        );
         let result = encode_png(width as usize, height as usize, pixel_bytes).and_then(|png| {
-            if let Some(parent) = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)
-                    .map_err(|error| format!("Could not create the screenshot folder: {error}"))?;
+                    .map_err(|e| format!("Could not create the screenshot folder: {e}"))?;
             }
-
-            fs::write(path, png).map_err(|error| format!("Could not save the screenshot: {error}"))
+            fs::write(path, png).map_err(|e| format!("Could not save the screenshot: {e}"))
         });
-
         DeleteObject(bitmap);
-
         result
     }
 }
 
 fn encode_png(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<u8>, String> {
-    let expected = width
-        .checked_mul(height)
-        .and_then(|size| size.checked_mul(4))
+    let expected = width.checked_mul(height).and_then(|s| s.checked_mul(4))
         .ok_or_else(|| "Screenshot dimensions are too large.".to_owned())?;
-
     if bgra.len() != expected {
         return Err("Screenshot pixel data has an unexpected size.".to_owned());
     }
-
     let mut raw = Vec::with_capacity(height * (width * 4 + 1));
-
     for row in bgra.chunks_exact(width * 4) {
         raw.push(0);
-
         for pixel in row.chunks_exact(4) {
             raw.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
     }
-
     let mut zlib = vec![0x78, 0x01];
-
     let mut offset = 0;
-
     while offset < raw.len() {
         let length = (raw.len() - offset).min(65_535);
-
         let final_block = offset + length == raw.len();
-
         zlib.push(if final_block { 1 } else { 0 });
-
         let len = length as u16;
-
         zlib.extend_from_slice(&len.to_le_bytes());
         zlib.extend_from_slice(&(!len).to_le_bytes());
         zlib.extend_from_slice(&raw[offset..offset + length]);
-
         offset += length;
     }
-
     let mut a = 1u32;
     let mut b = 0u32;
-
     for byte in &raw {
         a = (a + u32::from(*byte)) % 65_521;
         b = (b + a) % 65_521;
     }
-
     zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-
     let mut header = Vec::with_capacity(13);
-
     header.extend_from_slice(&(width as u32).to_be_bytes());
     header.extend_from_slice(&(height as u32).to_be_bytes());
     header.extend_from_slice(&[8, 6, 0, 0, 0]);
-
     png_chunk(&mut png, b"IHDR", &header);
     png_chunk(&mut png, b"IDAT", &zlib);
     png_chunk(&mut png, b"IEND", &[]);
-
     Ok(png)
 }
 
@@ -1642,30 +1494,22 @@ fn png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     output.extend_from_slice(&(data.len() as u32).to_be_bytes());
     output.extend_from_slice(kind);
     output.extend_from_slice(data);
-
     let mut crc = 0xFFFF_FFFFu32;
-
     for byte in kind.iter().chain(data) {
         crc ^= u32::from(*byte);
-
         for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
         }
     }
-
     output.extend_from_slice(&(!crc).to_be_bytes());
 }
+
+// ---- Entry point ----------------------------------------------------------
 
 fn run() -> Result<(), String> {
     unsafe {
         let screenshot_path = screenshot_path_from_args();
-
         let instance = GetModuleHandleW(ptr::null());
-
         let class_name = wide("LinkDropWindowClass");
         let window_title = wide("LinkDrop | Direct File Downloader");
 
@@ -1693,44 +1537,36 @@ fn run() -> Result<(), String> {
 
         let mut state = Box::new(WindowState::new());
 
+        let (server_tx, server_rx) = mpsc::channel::<ServerRequest>();
+        match start_bridge_server(server_tx) {
+            Ok(()) => { state.server_requests = Some(server_rx); }
+            Err(error) => {
+                // Bridge unavailable — the rest of the app still works.
+                eprintln!("Warning: {error}");
+            }
+        }
+
         let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            window_title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            0x80000000u32 as i32,
-            0x80000000u32 as i32,
-            960,
-            720,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            instance,
+            0, class_name.as_ptr(), window_title.as_ptr(), WS_OVERLAPPEDWINDOW,
+            0x80000000u32 as i32, 0x80000000u32 as i32, 960, 720,
+            ptr::null_mut(), ptr::null_mut(), instance,
             &mut *state as *mut WindowState as *mut c_void,
         );
-
         if hwnd.is_null() {
             return Err("Could not create the application window.".to_owned());
         }
 
         if let Some(path) = screenshot_path {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-
             SetWindowPos(
-                hwnd,
-                1usize as HWND,
-                0,
-                0,
-                0,
-                0,
+                hwnd, 1usize as HWND, 0, 0, 0, 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
-
             for _ in 0..120 {
                 InvalidateRect(hwnd, ptr::null(), 1);
                 UpdateWindow(hwnd);
                 Sleep(8);
             }
-
             save_window_png(hwnd, &path)?;
             PostQuitMessage(0);
         } else {
@@ -1739,19 +1575,13 @@ fn run() -> Result<(), String> {
         }
 
         let mut message: Msg = zeroed();
-
         loop {
             let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
-
-            if result <= 0 {
-                break;
-            }
-
+            if result <= 0 { break; }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
-
     Ok(())
 }
 
@@ -1771,18 +1601,14 @@ mod naming_tests {
         let suggested = response_filename("attachment; filename*=UTF-8''My%20clip.webm")
             .expect("filename parameter is present");
         assert_eq!(safe_file_component(&suggested), "My clip.webm");
-        assert_eq!(
-            safe_file_component("folder\\\u{5c}unsafe:name?.mp4"),
-            "unsafename.mp4"
-        );
+        assert_eq!(safe_file_component("folder\\\u{5c}unsafe:name?.mp4"), "unsafename.mp4");
     }
 
     #[test]
     fn direct_file_preview_uses_url_filename_and_custom_folder() {
         let folder = PathBuf::from("C:\\Users\\Test\\Videos");
         let preview = direct_file_preview_path(
-            "https://media.example.test/clips/Field%20trip.mp4?token=hidden",
-            &folder,
+            "https://media.example.test/clips/Field%20trip.mp4?token=hidden", &folder,
         );
         assert_eq!(preview, folder.join("Field trip.mp4"));
     }
@@ -1798,13 +1624,60 @@ mod naming_tests {
     fn chooses_mime_extension_for_automatic_name() {
         let directory = PathBuf::from("auto-name-check/");
         let chosen = choose_download_path(
-            "https://media.example.test/My%20clip",
-            &directory,
-            "video/mp4",
-            "",
-        )
-        .expect("automatic path can be derived");
+            "https://media.example.test/My%20clip", &directory, "video/mp4", "",
+        ).expect("automatic path can be derived");
         assert_eq!(chosen, directory.join("My clip.mp4"));
+    }
+
+    // --- Bridge tests ----------------------------------------------------
+
+    #[test]
+    fn accepts_only_localhost_host_header() {
+        assert!(is_valid_bridge_host("127.0.0.1:47654"));
+        assert!(is_valid_bridge_host("localhost:47654"));
+        assert!(is_valid_bridge_host("LOCALHOST:47654"));
+        assert!(!is_valid_bridge_host("127.0.0.1"));
+        assert!(!is_valid_bridge_host("192.168.1.1:47654"));
+        assert!(!is_valid_bridge_host("example.com:47654"));
+        assert!(!is_valid_bridge_host(""));
+    }
+
+    #[test]
+    fn accepts_only_extension_origins() {
+        assert!(is_extension_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_extension_origin("extension://abcdef"));
+        assert!(!is_extension_origin("https://example.com"));
+        assert!(!is_extension_origin("null"));
+        assert!(!is_extension_origin(""));
+    }
+
+    #[test]
+    fn rejects_unsafe_download_urls() {
+        assert!(is_valid_download_url("https://example.com/file.zip"));
+        assert!(is_valid_download_url("http://example.com/file.zip"));
+        assert!(!is_valid_download_url("ftp://example.com/file.zip"));
+        assert!(!is_valid_download_url("file:///C:/temp/x"));
+        assert!(!is_valid_download_url("javascript:alert(1)"));
+        assert!(!is_valid_download_url("https://example.com/a b"));
+        assert!(!is_valid_download_url("https://example.com/a\nb"));
+        assert!(!is_valid_download_url(""));
+    }
+
+    #[test]
+    fn parses_minimal_json_body() {
+        assert_eq!(parse_json_url(r#"{"url":"https://example.com/a.zip"}"#),
+                   Ok("https://example.com/a.zip".to_string()));
+        assert_eq!(parse_json_url(r#" { "url" : "https://x" } "#),
+                   Ok("https://x".to_string()));
+        assert_eq!(parse_json_url(r#"{"url":"a\"b"}"#), Ok("a\"b".to_string()));
+        assert!(parse_json_url("not json").is_err());
+        assert!(parse_json_url(r#"{"other":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn finds_header_terminator() {
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"), Some(25));
+        assert_eq!(find_header_end(b"no terminator here"), None);
     }
 }
 
@@ -1812,7 +1685,6 @@ fn main() {
     if let Err(error) = run() {
         let message = wide(&error);
         let caption = wide("LinkDrop");
-
         unsafe {
             MessageBoxW(ptr::null_mut(), message.as_ptr(), caption.as_ptr(), 0x10);
         }

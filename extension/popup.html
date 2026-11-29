@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DropLink</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="" class="logo">
+    <div class="titles">
+      <h1>DropLink</h1>
+      <p class="subtitle">Send a direct file link</p>
+    </div>
+    <span id="status" class="status unknown" title="Checking…"></span>
+  </header>
+
+  <label for="url">File URL</label>
+  <input id="url" type="url" placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false">
+
+  <div class="actions">
+    <button id="send" class="primary" type="button">Send to DropLink</button>
+    <button id="current" class="secondary" type="button">Use Current Page URL</button>
+  </div>
+
+  <p id="message" class="message" role="status" aria-live="polite"></p>
+  <p class="hint">DropLink desktop app must be running.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>
