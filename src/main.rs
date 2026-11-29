@@ -684,6 +684,8 @@ unsafe fn start_download(hwnd: HWND, state: &mut WindowState) -> Result<(), Stri
 }
 
 unsafe fn handle_server_request(hwnd: HWND, state: &mut WindowState, request: ServerRequest) {
+    // If the app was minimized to the tray, bring it back when the extension starts a download.
+    restore_window(hwnd);
     if state.download_events.is_some() {
         let _ = request
             .response
