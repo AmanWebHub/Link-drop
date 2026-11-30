@@ -1,4 +1,6 @@
 const BRIDGE = 'http://127.0.0.1:47654';
+const CAPTURE_KEY = 'autoCapture';
+const RECENT_KEY = 'recentActivity';
 const PING_TIMEOUT_MS = 2000;
 const SEND_TIMEOUT_MS = 12000;
 
@@ -8,6 +10,9 @@ const els = {
   send:    document.getElementById('send'),
   current: document.getElementById('current'),
   message: document.getElementById('message'),
+  capture: document.getElementById('auto-capture'),
+  activityList: document.getElementById('activity-list'),
+  activityClear: document.getElementById('activity-clear'),
 };
 
 function setStatus(connected) {
@@ -34,19 +39,19 @@ function isValidHttpUrl(value) {
 
 async function ping() {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), PING_TIMEOUT_MS);
+  const t = setTimeout(() => ctrl.abort(), PING_TIMEOUT_MS);
   try {
     const r = await fetch(BRIDGE + '/ping', { cache: 'no-store', signal: ctrl.signal });
     if (!r.ok) return false;
     const data = await r.json();
     return data && data.ok === true && data.app === 'DropLink';
   } catch { return false; }
-  finally { clearTimeout(timer); }
+  finally { clearTimeout(t); }
 }
 
 async function sendUrl(url) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), SEND_TIMEOUT_MS);
+  const t = setTimeout(() => ctrl.abort(), SEND_TIMEOUT_MS);
   try {
     const r = await fetch(BRIDGE + '/download', {
       method: 'POST',
@@ -64,7 +69,7 @@ async function sendUrl(url) {
   } catch (e) {
     if (e.name === 'AbortError') return { ok: false, error: 'DropLink did not respond in time.' };
     return { ok: false, error: 'Could not reach DropLink. Is the desktop app running?' };
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(t); }
 }
 
 async function handleSend() {
@@ -91,6 +96,8 @@ async function handleSend() {
 
   if (result.ok) showMessage('Sent to DropLink. The download has started.', 'success');
   else showMessage(result.error, 'error');
+
+  loadActivity();
 }
 
 async function handleCurrentPage() {
@@ -107,8 +114,66 @@ async function handleCurrentPage() {
   }
 }
 
+// ---- Auto-capture toggle --------------------------------------------------
+
+async function loadCaptureSetting() {
+  try {
+    const result = await chrome.storage.local.get(CAPTURE_KEY);
+    els.capture.checked = result[CAPTURE_KEY] !== false;
+  } catch {
+    els.capture.checked = true;
+  }
+}
+function saveCaptureSetting() {
+  chrome.storage.local.set({ [CAPTURE_KEY]: els.capture.checked }).catch(() => {});
+}
+
+// ---- Recent activity -----------------------------------------------------
+
+async function loadActivity() {
+  try {
+    const result = await chrome.storage.local.get(RECENT_KEY);
+    const list = Array.isArray(result[RECENT_KEY]) ? result[RECENT_KEY] : [];
+    els.activityList.innerHTML = '';
+    if (list.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = 'No captures yet';
+      els.activityList.appendChild(li);
+      return;
+    }
+    for (const entry of list) {
+      const li = document.createElement('li');
+      li.className = entry.ok ? 'ok' : 'err';
+      const time = new Date(entry.at).toLocaleTimeString();
+      const status = entry.ok ? '✓' : '✗';
+      const shortUrl = entry.url && entry.url.length > 70
+        ? entry.url.slice(0, 70) + '…'
+        : (entry.url || '(empty)');
+      li.textContent = `${status} [${time}] ${shortUrl}` +
+        (entry.error ? ` — ${entry.error}` : '');
+      els.activityList.appendChild(li);
+    }
+  } catch (e) {
+    console.warn('[DropLink] loadActivity failed:', e);
+  }
+}
+
+async function clearActivity() {
+  try {
+    await chrome.storage.local.set({ [RECENT_KEY]: [] });
+    loadActivity();
+  } catch {}
+}
+
+// ---- Wire up ------------------------------------------------------------
+
 els.send.addEventListener('click', handleSend);
 els.current.addEventListener('click', handleCurrentPage);
 els.url.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleSend(); });
+els.capture.addEventListener('change', saveCaptureSetting);
+els.activityClear.addEventListener('click', clearActivity);
 
+loadCaptureSetting();
+loadActivity();
 ping().then(setStatus);

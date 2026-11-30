@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "DropLink Connector",
   "description": "Send direct file links to the DropLink desktop application.",
-  "version": "1.0.0",
-  "permissions": ["contextMenus", "activeTab"],
+  "version": "1.2.0",
+  "permissions": ["contextMenus", "activeTab", "downloads", "downloads.ui", "storage"],
   "host_permissions": ["http://127.0.0.1:47654/*"],
   "action": {
     "default_popup": "popup.html",

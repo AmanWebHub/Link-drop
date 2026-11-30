@@ -24,6 +24,27 @@
   </div>
 
   <p id="message" class="message" role="status" aria-live="polite"></p>
+
+  <div class="settings">
+    <label class="toggle">
+      <input type="checkbox" id="auto-capture">
+      <span>Auto-capture browser downloads</span>
+    </label>
+    <p class="settings-hint">
+      When enabled, downloads started in your browser (like the Chrome installer) are sent to DropLink. The browser copy is cancelled after DropLink accepts it.
+    </p>
+  </div>
+
+  <div class="activity">
+    <div class="activity-header">
+      <h2>Recent activity</h2>
+      <button id="activity-clear" class="link-button" type="button">clear</button>
+    </div>
+    <ul id="activity-list" class="activity-list">
+      <li class="empty">No captures yet</li>
+    </ul>
+  </div>
+
   <p class="hint">DropLink desktop app must be running.</p>
 
   <script src="popup.js"></script>

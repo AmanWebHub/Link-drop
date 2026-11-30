@@ -56,4 +56,82 @@ button.secondary:hover { background: #2b3a4a; }
 .message.success { background: #1f3a22; color: #a7d6a4; display: block; }
 .message.info    { background: #232f3d; color: #c4d0dc; display: block; }
 
+/* Settings */
+.settings {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #2b3a4a;
+}
+label.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #e8eef4;
+  margin-bottom: 0;
+}
+label.toggle input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #a7d6a4;
+}
+.settings-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #6b7f92;
+  line-height: 1.4;
+}
+
+/* Recent activity */
+.activity {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #2b3a4a;
+}
+.activity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.activity-header h2 {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #8fa3b8;
+}
+.link-button {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 11px;
+  color: #8fa3b8;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.activity-list {
+  list-style: none;
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.activity-list li {
+  padding: 4px 6px;
+  border-radius: 4px;
+  margin-bottom: 3px;
+  word-break: break-all;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  background: #232f3d;
+  color: #c4d0dc;
+}
+.activity-list li.ok  { color: #a7d6a4; }
+.activity-list li.err { color: #ff8a80; }
+.activity-list li.empty { color: #6b7f92; font-style: italic; font-family: inherit; }
+
 .hint { margin-top: 12px; font-size: 11px; color: #6b7f92; text-align: center; }
