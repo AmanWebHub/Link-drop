@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -23,6 +24,13 @@ const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_NULL: u32 = 0x0000;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+
+const APP_NAME: &str = "DropLink";
+const APP_ICON_RESOURCE_ID: usize = 1;
+
 const DOWNLOAD_TIMER_ID: usize = 1;
 const SERVER_POLL_TIMER_ID: usize = 2;
 const URL_CONTROL_ID: usize = 101;
@@ -65,7 +73,6 @@ const HTTP_QUERY_CONTENT_DISPOSITION: u32 = 47;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
 const ES_READONLY: u32 = 0x0800;
 
-// --- Local bridge server ---------------------------------------------------
 const BRIDGE_ADDR: &str = "127.0.0.1:47654";
 const BRIDGE_MAX_HEADER_BYTES: usize = 8 * 1024;
 const BRIDGE_MAX_BODY_BYTES: usize = 4 * 1024;
@@ -74,7 +81,6 @@ const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_GUI_TIMEOUT: Duration = Duration::from_secs(3);
 
-// --- System tray -----------------------------------------------------------
 const TRAY_ICON_ID: u32 = 1;
 const NIM_ADD: u32 = 0x00000000;
 const NIM_DELETE: u32 = 0x00000002;
@@ -85,12 +91,11 @@ const MF_STRING: u32 = 0x0000;
 const MF_SEPARATOR: u32 = 0x0800;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_BOTTOMALIGN: u32 = 0x0020;
-const IDI_APPLICATION: usize = 32512; // 0x7F00
+const IDI_APPLICATION: usize = 32512;
 const TRAY_MENU_OPEN: usize = 2001;
 const TRAY_MENU_MINIMIZE: usize = 2002;
 const TRAY_MENU_EXIT: usize = 2003;
 
-// Registered window messages, resolved once at startup.
 static WM_TRAYICON_MSG: AtomicU32 = AtomicU32::new(0);
 static WM_TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -146,10 +151,7 @@ struct WndClassExW {
 }
 
 #[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
+struct Point { x: i32, y: i32 }
 
 #[repr(C)]
 struct Msg {
@@ -167,10 +169,7 @@ struct CreateStructW {
     instance: HINSTANCE,
     menu: HMENU,
     parent: HWND,
-    cy: i32,
-    cx: i32,
-    y: i32,
-    x: i32,
+    cy: i32, cx: i32, y: i32, x: i32,
     style: i32,
     name: *const u16,
     class: *const u16,
@@ -190,12 +189,7 @@ struct BrowseInfoW {
 }
 
 #[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 
 #[repr(C)]
 struct PaintStruct {
@@ -228,8 +222,6 @@ struct BitmapInfo {
     colors: [u32; 1],
 }
 
-// NOTIFYICONDATAW — full V4-sized structure. On x64 this is 976 bytes.
-// Using the full size is accepted by all supported Windows versions.
 #[repr(C)]
 struct NotifyIconDataW {
     cb_size: u32,
@@ -374,8 +366,6 @@ extern "system" {
         buffer_length: *mut u32, index: *mut u32,
     ) -> BOOL;
 }
-
-// ----------------------------------------------------------------------------
 
 enum DownloadEvent {
     Progress { percent: Option<usize>, text: String },
@@ -628,8 +618,6 @@ unsafe fn create_controls(hwnd: HWND, state: &mut WindowState, instance: HINSTAN
     apply_font(footer, state.normal_font);
 }
 
-// ---- Download-start logic --------------------------------------------------
-
 unsafe fn start_download(hwnd: HWND, state: &mut WindowState) -> Result<(), String> {
     if state.download_events.is_some() {
         return Err("DropLink is already downloading a file.".to_owned());
@@ -684,7 +672,6 @@ unsafe fn start_download(hwnd: HWND, state: &mut WindowState) -> Result<(), Stri
 }
 
 unsafe fn handle_server_request(hwnd: HWND, state: &mut WindowState, request: ServerRequest) {
-    // If the app was minimized to the tray, bring it back when the extension starts a download.
     restore_window(hwnd);
     if state.download_events.is_some() {
         let _ = request
@@ -706,7 +693,15 @@ unsafe fn handle_server_request(hwnd: HWND, state: &mut WindowState, request: Se
     }
 }
 
-// ---- System tray helpers ---------------------------------------------------
+unsafe fn load_app_icon() -> HICON {
+    let instance = GetModuleHandleW(ptr::null());
+    let icon = LoadIconW(instance, APP_ICON_RESOURCE_ID as *const u16);
+    if icon.is_null() {
+        LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)
+    } else {
+        icon
+    }
+}
 
 unsafe fn add_tray_icon(hwnd: HWND, state: &mut WindowState) -> bool {
     if state.tray_icon_added {
@@ -719,10 +714,10 @@ unsafe fn add_tray_icon(hwnd: HWND, state: &mut WindowState) -> bool {
     nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.u_callback_message = WM_TRAYICON_MSG.load(Ordering::Relaxed);
     if state.tray_icon.is_null() {
-        state.tray_icon = LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
+        state.tray_icon = load_app_icon();
     }
     nid.h_icon = state.tray_icon;
-    let tip = wide("DropLink");
+    let tip = wide(APP_NAME);
     for i in 0..tip.len().min(127) {
         nid.sz_tip[i] = tip[i];
     }
@@ -773,7 +768,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, TRAY_MENU_EXIT, exit_label.as_ptr());
 
-    // Required by Microsoft docs so the menu dismisses on click-away.
     SetForegroundWindow(hwnd);
     TrackPopupMenu(
         menu,
@@ -788,8 +782,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
 }
 
-// ---- Window procedure ------------------------------------------------------
-
 unsafe extern "system" fn window_proc(
     hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM,
 ) -> LRESULT {
@@ -803,10 +795,8 @@ unsafe extern "system" fn window_proc(
 
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
 
-    // Handle the dynamically registered messages first.
     let taskbar_created = WM_TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if taskbar_created != 0 && message == taskbar_created {
-        // Windows Explorer restarted — the tray icon is gone, re-add it.
         if !state_ptr.is_null() {
             (*state_ptr).tray_icon_added = false;
             add_tray_icon(hwnd, &mut *state_ptr);
@@ -816,7 +806,6 @@ unsafe extern "system" fn window_proc(
 
     let tray_msg = WM_TRAYICON_MSG.load(Ordering::Relaxed);
     if tray_msg != 0 && message == tray_msg {
-        // V0 (default): LOWORD is the mouse/notification event.
         let event = (l_param as u32) & 0xFFFF;
         match event {
             WM_LBUTTONDBLCLK => { restore_window(hwnd); }
@@ -835,13 +824,17 @@ unsafe extern "system" fn window_proc(
                 if (*state_ptr).server_requests.is_some() {
                     SetTimer(hwnd, SERVER_POLL_TIMER_ID, 100, None);
                 }
+                let icon = load_app_icon();
+                if !icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icon as LPARAM);
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
+                }
                 add_tray_icon(hwnd, &mut *state_ptr);
             }
             0
         }
 
         WM_CLOSE => {
-            // X button hides to tray. The tray "Exit" item destroys the window.
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
                 if state.exiting {
@@ -849,7 +842,6 @@ unsafe extern "system" fn window_proc(
                 } else if state.tray_icon_added {
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
-                    // No tray icon means we couldn't hide safely — close normally.
                     DestroyWindow(hwnd);
                 }
             } else {
@@ -893,16 +885,9 @@ unsafe extern "system" fn window_proc(
             let control_id = w_param & 0xFFFF;
             let notification_code = (w_param >> 16) & 0xFFFF;
 
-            // Tray menu commands
             match control_id {
-                TRAY_MENU_OPEN => {
-                    restore_window(hwnd);
-                    return 0;
-                }
-                TRAY_MENU_MINIMIZE => {
-                    ShowWindow(hwnd, SW_HIDE);
-                    return 0;
-                }
+                TRAY_MENU_OPEN => { restore_window(hwnd); return 0; }
+                TRAY_MENU_MINIMIZE => { ShowWindow(hwnd, SW_HIDE); return 0; }
                 TRAY_MENU_EXIT => {
                     if !state_ptr.is_null() {
                         (*state_ptr).exiting = true;
@@ -1004,9 +989,7 @@ unsafe extern "system" fn window_proc(
 
         WM_DESTROY => {
             if !state_ptr.is_null() {
-                // Remove the tray icon before exiting so no orphaned icon remains.
                 remove_tray_icon(hwnd, &mut *state_ptr);
-
                 if !(*state_ptr).normal_font.is_null() {
                     DeleteObject((*state_ptr).normal_font);
                 }
@@ -1021,8 +1004,6 @@ unsafe extern "system" fn window_proc(
         _ => DefWindowProcW(hwnd, message, w_param, l_param),
     }
 }
-
-// ---- Direct-download engine (unchanged) -----------------------------------
 
 struct InternetHandle(HINTERNET);
 impl Drop for InternetHandle {
@@ -1264,7 +1245,6 @@ fn extract_download_link(page_url: &str, html: &str) -> Option<String> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     if let Some((_, url)) = candidates.into_iter().next() { return Some(url); }
-    // Handle common meta-refresh landing pages.
     if let Some(pos) = lower.find("url=") {
         let raw = html[pos + 4..].trim_start().trim_start_matches(['\'', '"']);
         let value = raw.split(['\'', '"', ';', '>']).next().unwrap_or("").trim();
@@ -1294,9 +1274,6 @@ fn download_direct_file_inner(
         return Err("The destination already exists; choose a different file name.".to_owned());
     }
     let mut temporary_path = None;
-    // If this URL is an HTML landing page, the recursive call owns the actual
-    // temporary file and final rename. Do not run this outer invocation's
-    // temporary-file finalizer a second time.
     let mut delegated_download = false;
     let url_wide = wide(url);
     let agent = wide("LinkDrop/0.1");
@@ -1416,11 +1393,7 @@ fn download_direct_file_inner(
     })();
 
     match request_result {
-        Ok((bytes, saved_path)) if delegated_download => {
-            // The recursive invocation has already completed the .part -> final
-            // rename and updated requested_destination.
-            Ok((bytes, saved_path))
-        }
+        Ok((bytes, saved_path)) if delegated_download => Ok((bytes, saved_path)),
         Ok((bytes, saved_path)) => {
             let Some(part_path) = temporary_path else {
                 return Err("The temporary download path was not prepared.".to_owned());
@@ -1455,8 +1428,6 @@ fn direct_file_preview_path(url: &str, folder: &PathBuf) -> PathBuf {
     };
     folder.join(filename)
 }
-
-// ---- Local HTTP bridge server (unchanged) ---------------------------------
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
@@ -1723,8 +1694,6 @@ fn start_bridge_server(sender: Sender<ServerRequest>) -> Result<(), String> {
     Ok(())
 }
 
-// ---- Screenshot helper (unchanged) ----------------------------------------
-
 fn screenshot_path_from_args() -> Option<PathBuf> {
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -1848,16 +1817,13 @@ fn png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     output.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-// ---- Entry point ----------------------------------------------------------
-
 fn run() -> Result<(), String> {
     unsafe {
         let screenshot_path = screenshot_path_from_args();
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("LinkDropWindowClass");
-        let window_title = wide("LinkDrop | Direct File Downloader");
+        let window_title = wide(&format!("{} | Direct File Downloader", APP_NAME));
 
-        // Register the custom tray message and the Explorer-restart message once.
         WM_TRAYICON_MSG.store(
             RegisterWindowMessageW(wide("DropLinkTrayIcon").as_ptr()),
             Ordering::Relaxed,
@@ -1870,6 +1836,8 @@ fn run() -> Result<(), String> {
         BACKGROUND_BRUSH = CreateSolidBrush(0x0017202A);
         EDIT_BRUSH = CreateSolidBrush(0x00232F3D);
 
+        let app_icon = load_app_icon();
+
         let class = WndClassExW {
             cb_size: size_of::<WndClassExW>() as u32,
             style: 0x0002 | 0x0001,
@@ -1877,12 +1845,12 @@ fn run() -> Result<(), String> {
             cls_extra: 0,
             wnd_extra: 0,
             instance,
-            icon: ptr::null_mut(),
+            icon: app_icon,
             cursor: LoadCursorW(ptr::null_mut(), 32_512usize as *const u16),
             background: BACKGROUND_BRUSH,
             menu_name: ptr::null(),
             class_name: class_name.as_ptr(),
-            icon_small: ptr::null_mut(),
+            icon_small: app_icon,
         };
 
         if RegisterClassExW(&class) == 0 {
@@ -2041,7 +2009,7 @@ mod naming_tests {
 fn main() {
     if let Err(error) = run() {
         let message = wide(&error);
-        let caption = wide("LinkDrop");
+        let caption = wide(APP_NAME);
         unsafe {
             MessageBoxW(ptr::null_mut(), message.as_ptr(), caption.as_ptr(), 0x10);
         }

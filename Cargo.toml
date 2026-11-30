@@ -1,6 +1,10 @@
 [package]
 name = "linkdrop"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 [dependencies]
+# (none — all APIs are Win32 system libraries)
+
+[build-dependencies]
+winres = "0.1"
